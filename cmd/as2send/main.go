@@ -655,6 +655,10 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *days < 0 {
+		fmt.Fprintln(stderr, "error: --days must be >= 0")
+		return 2
+	}
 	if !*force {
 		for _, p := range []string{*outCert, *outKey} {
 			if _, err := os.Stat(p); err == nil {

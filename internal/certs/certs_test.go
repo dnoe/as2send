@@ -1,11 +1,17 @@
 package certs
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestGenerateLoadInspectRoundtrip(t *testing.T) {
@@ -85,5 +91,38 @@ func TestGenerateLoadInspectRoundtrip(t *testing.T) {
 	}
 	if _, _, err := LoadCertAndKey(certPath, filepath.Join(dir, "missing.key")); err == nil {
 		t.Fatalf("expected error for missing key file")
+	}
+
+	// Default commonName fallback when empty string is passed.
+	defPair, err := GenerateRSACertPair("", 10)
+	if err != nil {
+		t.Fatalf("GenerateRSACertPair default CN: %v", err)
+	}
+	if defPair.Cert.Subject.CommonName != "as2-station" {
+		t.Fatalf("expected default CN as2-station, got %q", defPair.Cert.Subject.CommonName)
+	}
+
+	// ECDSA + expired certificate branch in InspectCert.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(99),
+		Subject:      pkix.Name{CommonName: "expired-ec.example"},
+		NotBefore:    time.Now().Add(-72 * time.Hour),
+		NotAfter:     time.Now().Add(-24 * time.Hour),
+	}
+	ecDER, err := x509.CreateCertificate(rand.Reader, ecTmpl, ecTmpl, &ecKey.PublicKey, ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecCert, err := x509.ParseCertificate(ecDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecInfo := InspectCert(ecCert)
+	if ecInfo.KeyType != "ECDSA" || ecInfo.KeyBits != 256 || !ecInfo.Expired || ecInfo.DaysRemaining >= 0 {
+		t.Fatalf("unexpected ECDSA expired CertInfo: %+v", ecInfo)
 	}
 }

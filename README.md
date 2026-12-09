@@ -98,6 +98,8 @@ Key primitives include `as2.ExtractSignedParts` (verbatim raw MIME boundary slic
 
 ## Testing & Verification
 
+`as2send` maintains >=90% statement coverage across all packages and runs continuously via GitHub Actions CI across Linux, macOS, and Windows, including 5 native Go fuzzers (`FuzzExtractSignedParts`, `FuzzDecompressCMS`, `FuzzParseMDN`, `FuzzParseSummary`, `FuzzReorderFlags`) and allocation benchmarks.
+
 ```bash
 go vet ./...
 go test -count=1 -race -cover ./...

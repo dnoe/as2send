@@ -85,6 +85,21 @@ func TestParseSummary850810856997(t *testing.T) {
 	if _, ok := ParseSummary([]byte(`{"not":"x12"}`)); ok {
 		t.Fatalf("expected JSON payload not to match X12")
 	}
+	if got := elemAt([]string{"ISA"}, -1); got != "" {
+		t.Fatalf("expected empty for negative elemAt index, got %q", got)
+	}
+	if got := elemAt([]string{"ISA"}, 5); got != "" {
+		t.Fatalf("expected empty for out-of-bounds elemAt index, got %q", got)
+	}
+
+	// Non-standard custom delimiters (|, ^, :, \n segment terminator).
+	customISA := "ISA|00|          |00|          |ZZ|SENDER1        |ZZ|RECEIVER1      |261208|1200|^|00501|000000777|0|P|:\n" +
+		"GS|PO|SENDER1|RECEIVER1|20261208|1200|777|X|005010\n" +
+		"ST|850|0001\nBEG|00|NE|PO-CUSTOM-1\nSE|3|0001\nGE|1|777\nIEA|1|000000777\n"
+	csum, ok := ParseSummary([]byte(customISA))
+	if !ok || csum.Delimiters.Element != "|" || csum.Delimiters.Segment != "\n" || csum.ISA.ControlNumber != "000000777" {
+		t.Fatalf("unexpected custom delimiter summary: %+v", csum)
+	}
 }
 
 func FuzzParseSummary(f *testing.F) {

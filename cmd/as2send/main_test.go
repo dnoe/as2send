@@ -321,6 +321,112 @@ func TestCLIValidationAndErrorPaths(t *testing.T) {
 	if !strings.Contains(out.String(), "async (202 Accepted)") {
 		t.Fatalf("expected async output, got %s", out.String())
 	}
+
+	// Test reorderFlags directly across --, =, short/long value flags.
+	re := reorderFlags([]string{"pos1", "--alg", "sha-1", "--json=true", "--", "--literal"}, map[string]bool{"alg": true})
+	if strings.Join(re, " ") != "--alg sha-1 --json=true pos1 -- --literal" {
+		t.Fatalf("unexpected reorderFlags output: %v", re)
+	}
+}
+
+func TestAdditionalCLIBranches(t *testing.T) {
+	station, _ := certs.GenerateRSACertPair("station.edge", 365)
+	dir := t.TempDir()
+	stationCertPath := filepath.Join(dir, "station.pem")
+	_ = os.WriteFile(stationCertPath, station.CertPEM, 0644)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/badjson/api/loopback/sessions":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("{not-json"))
+		case "/badcert/api/loopback/sessions":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(loopbackSessionResp{
+				SessionID: "LOOP-BAD", InboundURL: "/loop/LOOP-BAD", StationCertPEM: "bad-pem",
+			})
+		case "/api/loopback/sessions", "/rel/api/loopback/sessions":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(loopbackSessionResp{
+				SessionID: "LOOP-REL", InboundURL: "/loop/LOOP-REL", StationCertPEM: string(station.CertPEM),
+			})
+		case "/loop/LOOP-REL", "/rel/loop/LOOP-REL":
+			raw, _ := io.ReadAll(r.Body)
+			res, err := as2.ProcessInbound(as2.InboundRequest{
+				Headers: r.Header, RawBody: raw, StationCert: station.Cert, StationKey: station.Key, LoopbackMode: true,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", res.MDNContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(res.MDNBody)
+		default:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	// 1. send HTTP 500 + --save-mdn invalid directory.
+	if code := run([]string{"send", "--url", srv.URL + "/err", "--to", "ST", "--partner-cert", stationCertPath}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("send 500 exit=%d want 1", code)
+	}
+	if code := run([]string{"send", "--url", srv.URL + "/loop/LOOP-REL", "--to", "ST", "--partner-cert", stationCertPath, "--save-mdn", filepath.Join(dir, "missing-dir", "mdn.txt")}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("save-mdn bad path exit=%d want 1", code)
+	}
+	if code := run([]string{"send", "--url", srv.URL + "/loop/LOOP-REL", "--to", "ST", "--partner-cert", stationCertPath, "--compress", "--compress-after-sign"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("compress-after-sign exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	// 2. loopback relative InboundURL with stdin, plus error modes.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"loopback", "--host", srv.URL + "/rel", "--file", "-"}, strings.NewReader(builtInSample850), &out, &errBuf); code != 0 {
+		t.Fatalf("relative loopback exit=%d stderr=%s", code, errBuf.String())
+	}
+	for _, hostSuffix := range []string{"/badjson", "/badcert", "/500"} {
+		if code := run([]string{"loopback", "--host", srv.URL + hostSuffix}, nil, &out, &errBuf); code != 1 {
+			t.Fatalf("loopback %s exit=%d want 1", hostSuffix, code)
+		}
+	}
+
+	// 3. keygen negative days and unwritable dir.
+	if code := run([]string{"keygen", "--days", "-1"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("keygen negative days exit=%d want 2", code)
+	}
+	if code := run([]string{"keygen", "--out-cert", filepath.Join(dir, "no-dir", "a.pem"), "--out-key", filepath.Join(dir, "no-dir", "a.key")}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("keygen bad dir exit=%d want 1", code)
+	}
+
+	// 4. verify-mdn with explicit --content-type on unsigned MDN + error paths.
+	mdnCT, mdnBody, err := as2.BuildMDN(as2.MDNOptions{
+		AS2From: "P", AS2To: "S", OriginalMessageID: "<1@test>", ReceivedContentMIC: "abc, sha-256", Disposition: "processed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := run([]string{"verify-mdn", "-", "--content-type", mdnCT, "--expected-mic", "abc, sha-256"}, bytes.NewReader(mdnBody), &out, &errBuf); code != 0 {
+		t.Fatalf("verify-mdn unsigned explicit CT exit=%d stderr=%s", code, errBuf.String())
+	}
+	if code := run([]string{"verify-mdn", "-", "--content-type", mdnCT, "--partner-cert", filepath.Join(dir, "missing.pem")}, bytes.NewReader(mdnBody), &out, &errBuf); code != 1 {
+		t.Fatalf("verify-mdn missing partner cert exit=%d want 1", code)
+	}
+	if code := run([]string{"cert-info", "-"}, strings.NewReader("not-pem"), &out, &errBuf); code != 1 {
+		t.Fatalf("cert-info bad pem exit=%d want 1", code)
+	}
+}
+
+func FuzzReorderFlags(f *testing.F) {
+	f.Add("file.edi --alg sha-256 --json")
+	f.Add("--strict-crlf - -- --literal")
+	f.Fuzz(func(t *testing.T, line string) {
+		args := strings.Fields(line)
+		_ = reorderFlags(args, map[string]bool{"alg": true, "partner-cert": true})
+	})
 }
 
 func TestCompiledBinaryEndToEnd(t *testing.T) {

@@ -2,8 +2,11 @@ package as2
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/dnoe/as2send/internal/certs"
+	"github.com/smallstep/pkcs7"
 )
 
 const sampleX12850 = "ISA*00*          *00*          *ZZ*ACMEPARTNER    *ZZ*AS2SENDDEMO    *261208*1200*U*00401*000000042*0*P*>~\r\n" +
@@ -394,6 +398,211 @@ func TestEdgeValidationHelpers(t *testing.T) {
 	if err != nil || !res.Encrypted || !res.SignatureVerify.Verified {
 		t.Fatalf("base64 EnvelopedData failed: %+v err=%v", res, err)
 	}
+}
+
+func TestAS2DeepEdgeCoverage(t *testing.T) {
+	station, _ := certs.GenerateRSACertPair("station", 365)
+
+	// 1. Construct BER compound OCTET STRING in CompressedData to exercise extractOctetString compound path.
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write([]byte("HELLO-CONSTRUCTED"))
+	_ = zw.Close()
+	zRaw := zbuf.Bytes()
+	chunk1, _ := asn1.Marshal(zRaw[:len(zRaw)/2])
+	chunk2, _ := asn1.Marshal(zRaw[len(zRaw)/2:])
+	compoundOctet, _ := asn1.Marshal(asn1.RawValue{
+		Class:      asn1.ClassUniversal,
+		Tag:        asn1.TagOctetString,
+		IsCompound: true,
+		Bytes:      append(chunk1, chunk2...),
+	})
+	cdDER, _ := asn1.Marshal(cmsCompressedData{
+		Version:              0,
+		CompressionAlgorithm: cmsAlgorithmIdentifier{Algorithm: OIDZlibCompress},
+		EncapContentInfo: cmsEncapsulatedContentInfo{
+			EContentType: OIDCMSData,
+			EContent: asn1.RawValue{
+				Class:      asn1.ClassContextSpecific,
+				Tag:        0,
+				IsCompound: true,
+				Bytes:      compoundOctet,
+			},
+		},
+	})
+	ciDER, _ := asn1.Marshal(cmsContentInfo{
+		ContentType: OIDCMSCompressedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      cdDER,
+		},
+	})
+	decomp, _, err := DecompressCMS(ciDER, DefaultMaxCompressRatio, DefaultMaxDecompBytes)
+	if err != nil || string(decomp) != "HELLO-CONSTRUCTED" {
+		t.Fatalf("compound OCTET STRING decompress failed: %q err=%v", string(decomp), err)
+	}
+
+	// Non-compressed ContentInfo OID error
+	nonCompCI, _ := asn1.Marshal(cmsContentInfo{
+		ContentType: OIDCMSData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: []byte{0x04, 0x00}},
+	})
+	if _, _, err := DecompressCMS(nonCompCI, 0, 0); !errors.Is(err, ErrNotCompressedCMS) {
+		t.Fatalf("expected ErrNotCompressedCMS, got %v", err)
+	}
+
+	// 2. decodeTransferBytes & SplitRawMIMEEntity & extractFilename paths.
+	derSample := []byte{0x30, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05}
+	if got, err := decodeTransferBytes(derSample, "binary"); err != nil || !bytes.Equal(got, derSample) {
+		t.Fatalf("binary DER decode failed: %v", err)
+	}
+	b64DER := []byte(base64.StdEncoding.EncodeToString(derSample))
+	if got, err := decodeTransferBytes(b64DER, ""); err != nil || !bytes.Equal(got, derSample) {
+		t.Fatalf("auto-detected base64 DER failed: %v", err)
+	}
+	rawNoPad := []byte(base64.RawStdEncoding.EncodeToString(derSample))
+	if got, err := decodeTransferBytes(rawNoPad, "base64"); err != nil || !bytes.Equal(got, derSample) {
+		t.Fatalf("RawStdEncoding base64 fallback failed: %v", err)
+	}
+	if got, err := decodeTransferBytes([]byte("abc"), "quoted-printable"); err != nil || string(got) != "abc" {
+		t.Fatalf("unknown CTE passthrough failed: %v", err)
+	}
+
+	// SplitRawMIMEEntity with \n\n before \r\n\r\n and missing separator.
+	if _, _, bare, err := SplitRawMIMEEntity([]byte("A: 1\n\nbody\r\n\r\n")); err != nil || !bare {
+		t.Fatalf("expected bare=true before CRLFCRLF, got bare=%v err=%v", bare, err)
+	}
+	if _, _, _, err := SplitRawMIMEEntity([]byte("no-separator")); err == nil {
+		t.Fatalf("expected missing separator error")
+	}
+
+	if fn := extractFilename([]byte("Content-Type: application/edi-x12; name=\"from_ct.edi\""), "application/edi-x12; name=\"from_ct.edi\""); fn != "from_ct.edi" {
+		t.Fatalf("expected filename fallback from Content-Type, got %q", fn)
+	}
+	if mid := NewMessageID(""); !strings.HasSuffix(mid, "@as2send.local>") {
+		t.Fatalf("expected default NewMessageID domain, got %q", mid)
+	}
+
+	// 3. CMS error & cipher-peek coverage.
+	if _, err := EncryptCMS([]byte("hi"), nil, CipherAES256CBC); err == nil {
+		t.Fatalf("expected error on nil recipient cert")
+	}
+	if _, err := EncryptCMS([]byte("hi"), station.Cert, CipherAlg("unknown")); err == nil {
+		t.Fatalf("expected error on invalid cipher")
+	}
+	if _, _, err := DecryptCMS([]byte("bad"), station.Cert, station.Key); err == nil {
+		t.Fatalf("expected parse error on DecryptCMS")
+	}
+	if _, _, err := DecryptCMS([]byte("bad"), nil, nil); err == nil {
+		t.Fatalf("expected missing cert error on DecryptCMS")
+	}
+	if _, err := SignDetachedCMS([]byte("hi"), nil, nil, "sha-256"); err == nil {
+		t.Fatalf("expected missing key error on SignDetachedCMS")
+	}
+	if _, err := SignDetachedCMS([]byte("hi"), station.Cert, station.Key, "md5"); err == nil {
+		t.Fatalf("expected invalid hash error on SignDetachedCMS")
+	}
+	if name := peekCipherName([]byte("bad")); name != "unknown" {
+		t.Fatalf("expected unknown peekCipherName, got %q", name)
+	}
+	// peekCipherName across OIDs
+	for _, tc := range []struct {
+		oid  asn1.ObjectIdentifier
+		want string
+	}{
+		{pkcs7.OIDEncryptionAlgorithmDESEDE3CBC, "3des-cbc"},
+		{pkcs7.OIDEncryptionAlgorithmDESCBC, "des-cbc"},
+		{pkcs7.OIDEncryptionAlgorithmAES256GCM, "aes256-gcm"},
+		{pkcs7.OIDEncryptionAlgorithmAES128GCM, "aes128-gcm"},
+		{asn1.ObjectIdentifier{1, 2, 3, 4}, "1.2.3.4"},
+	} {
+		var env cmsEnvelopedPeek
+		env.ContentType = OIDCMSData
+		env.Content.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm = tc.oid
+		if b, err := asn1.Marshal(env); err == nil {
+			if got := peekCipherName(b); got != tc.want {
+				t.Fatalf("peekCipherName(%v)=%q want %q", tc.oid, got, tc.want)
+			}
+		}
+	}
+
+	// Unsupported compression algorithm OID + bad zlib stream in DecompressCMS
+	badAlgCD, _ := asn1.Marshal(cmsCompressedData{
+		Version:              0,
+		CompressionAlgorithm: cmsAlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 2, 3}},
+		EncapContentInfo:     cmsEncapsulatedContentInfo{EContentType: OIDCMSData},
+	})
+	badAlgCI, _ := asn1.Marshal(cmsContentInfo{
+		ContentType: OIDCMSCompressedData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: badAlgCD},
+	})
+	if _, _, err := DecompressCMS(badAlgCI, 0, 0); err == nil {
+		t.Fatalf("expected unsupported compression OID error")
+	}
+
+	// BuildOutbound validation errors
+	if _, _, _, err := BuildOutbound(OutboundOptions{}); err == nil {
+		t.Fatalf("expected missing AS2From/AS2To error")
+	}
+	if _, _, _, err := BuildOutbound(OutboundOptions{AS2From: "A", AS2To: "B", Sign: true}); err == nil {
+		t.Fatalf("expected missing sender cert/key error")
+	}
+	if _, _, _, err := BuildOutbound(OutboundOptions{AS2From: "A", AS2To: "B", Encrypt: true}); err == nil {
+		t.Fatalf("expected missing partner cert error")
+	}
+	if _, _, _, err := BuildOutbound(OutboundOptions{AS2From: "A", AS2To: "B", HashAlg: "md5"}); err == nil {
+		t.Fatalf("expected invalid hash error")
+	}
+
+	// 4. ParseMDN error paths & SendOutbound HTTP error/malformed MDN.
+	if _, err := ParseMDN("invalid/", []byte("x"), nil); err == nil {
+		t.Fatalf("expected ParseMDN Content-Type error")
+	}
+	if _, err := ParseMDN("multipart/report; report-type=disposition-notification", []byte("x"), nil); err == nil {
+		t.Fatalf("expected ParseMDN missing boundary error")
+	}
+	badSigsCT := `multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary="s1"`
+	if _, err := ParseMDN(badSigsCT, []byte("--s1\r\nonly1\r\n--s1--\r\n"), nil); err == nil {
+		t.Fatalf("expected ParseMDN signed parts error")
+	}
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/500" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "multipart/report; boundary=\"x\"")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("corrupt mdn body"))
+	}))
+	defer errSrv.Close()
+
+	if res, err := SendOutbound(context.Background(), errSrv.Client(), OutboundOptions{
+		TargetURL: errSrv.URL + "/500", AS2From: "A", AS2To: "B", Payload: []byte("X"),
+	}); err != nil || res.HTTPStatus != 500 || res.MICMatched {
+		t.Fatalf("unexpected HTTP 500 SendOutbound result: %+v err=%v", res, err)
+	}
+	if _, err := SendOutbound(context.Background(), errSrv.Client(), OutboundOptions{
+		TargetURL: errSrv.URL + "/badmdn", AS2From: "A", AS2To: "B", Payload: []byte("X"),
+	}); err == nil {
+		t.Fatalf("expected ParseMDN error on malformed 200 OK body")
+	}
+}
+
+func FuzzParseMDN(f *testing.F) {
+	ct, body, _ := BuildMDN(MDNOptions{
+		AS2From:           "P",
+		AS2To:             "S",
+		OriginalMessageID: "<1@test>",
+		Disposition:       "processed",
+	})
+	f.Add(ct, body)
+	f.Add("multipart/signed; boundary=b", []byte("--b\r\nhi\r\n--b--\r\n"))
+	f.Fuzz(func(t *testing.T, contentType string, raw []byte) {
+		_, _ = ParseMDN(contentType, raw, nil)
+	})
 }
 
 func FuzzExtractSignedParts(f *testing.F) {

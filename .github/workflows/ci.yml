@@ -30,18 +30,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run race tests & enforce coverage >= 80%
+      - name: Run race tests & enforce coverage >= 90%
         shell: bash
         run: |
           go test -count=1 -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
           echo "Total coverage: ${total}%"
-          awk -v t="$total" 'BEGIN { if (t+0 < 80.0) { print "Coverage below 80% threshold"; exit 1 } }'
+          awk -v t="$total" 'BEGIN { if (t+0 < 90.0) { print "Coverage below 90% threshold"; exit 1 } }'
       - name: Run native Go fuzz smoke tests
         run: |
           go test -run=^$ -fuzz=FuzzExtractSignedParts -fuzztime=3s ./pkg/as2
           go test -run=^$ -fuzz=FuzzDecompressCMS -fuzztime=3s ./pkg/as2
+          go test -run=^$ -fuzz=FuzzParseMDN -fuzztime=3s ./pkg/as2
           go test -run=^$ -fuzz=FuzzParseSummary -fuzztime=3s ./pkg/x12
+          go test -run=^$ -fuzz=FuzzReorderFlags -fuzztime=3s ./cmd/as2send
       - name: Run benchmark smoke tests
         run: go test -run=^$ -bench=. -benchtime=100ms ./...
