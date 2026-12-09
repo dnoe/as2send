@@ -3,6 +3,7 @@ package as2
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"math/big"
 	"mime/quotedprintable"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -458,5 +460,181 @@ func TestMIMEBoundaryTransportPaddingPrefixAndOpaqueSignedData(t *testing.T) {
 	}
 	if !strings.Contains(string(res.DecryptedPayload), "PO-2026-8841") {
 		t.Fatalf("unexpected opaque payload: %q", string(res.DecryptedPayload))
+	}
+}
+
+func TestHelpersAndSendOutboundBranches(t *testing.T) {
+	// 1. Header sanitization, MIC header parsing, and DNO micAlg helper.
+	if got := QuoteAS2Name("BAD\r\n\x00 NAME"); got != `"BAD NAME"` {
+		t.Fatalf("QuoteAS2Name=%q want %q", got, `"BAD NAME"`)
+	}
+	if _, _, ok := ParseMICHeader(""); ok {
+		t.Fatal("expected ok=false on empty MIC header")
+	}
+	if _, _, ok := ParseMICHeader("onlydigest"); ok {
+		t.Fatal("expected ok=false for MIC missing comma")
+	}
+	if _, _, ok := ParseMICHeader("YWJj, md2"); ok {
+		t.Fatal("expected ok=false for unsupported MIC alg")
+	}
+	if MICsEqual("YWJj, sha-256", "eHl6, sha-256") || !MICsEqual("YWJj, sha256", "YWJj, sha-256") {
+		t.Fatal("unexpected MICsEqual result")
+	}
+	if parseMicAlgFromOptions("") != "sha-256" || parseMicAlgFromOptions("signed-receipt-micalg=optional, sha1") != "sha-1" {
+		t.Fatal("unexpected parseMicAlgFromOptions result")
+	}
+
+	// 2. berToDER edge cases: multi-byte high tag, truncated length, max depth.
+	if _, err := berToDER([]byte{0x1f, 0x81}); err == nil {
+		t.Fatal("expected error on truncated high-tag BER")
+	}
+	if _, _, _, _, tagNum, err := parseBERTag([]byte{0x1f, 0x81, 0x05}); err != nil || tagNum != 0x85 {
+		t.Fatalf("valid multi-byte tag failed: tagNum=%d err=%v", tagNum, err)
+	}
+	if _, err := berToDER([]byte{0x30, 0x81}); err == nil {
+		t.Fatal("expected error on truncated long-form length")
+	}
+	var deep []byte
+	deep = []byte{0x04, 0x00}
+	for i := 0; i < maxBERDepth+2; i++ {
+		deep = append([]byte{0x30, 0x80}, append(deep, 0x00, 0x00)...)
+	}
+	if _, err := berToDER(deep); err == nil {
+		t.Fatal("expected max BER depth error")
+	}
+
+	// 3. SendOutbound response & error matrix.
+	station, _ := certs.GenerateRSACertPair("send-station", 30)
+	sender, _ := certs.GenerateRSACertPair("send-sender", 30)
+
+	var handler func(w http.ResponseWriter, r *http.Request)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler(w, r) }))
+	defer srv.Close()
+
+	send := func(asyncURL string, signedMDN bool) (*OutboundResult, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return SendOutbound(ctx, srv.Client(), OutboundOptions{
+			TargetURL:        srv.URL,
+			AS2From:          "SND",
+			AS2To:            "STN",
+			Payload:          []byte(sampleX12850),
+			Sign:             true,
+			Encrypt:          true,
+			RequestSignedMDN: signedMDN,
+			AsyncMDNURL:      asyncURL,
+			SenderCert:       sender.Cert,
+			SenderKey:        sender.Key,
+			PartnerCert:      station.Cert,
+		})
+	}
+
+	// HTTP 500
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "err", http.StatusInternalServerError)
+	}
+	if res, err := send("", true); err != nil || res.Delivered || res.HTTPStatus != 500 {
+		t.Fatalf("500 branch: res=%+v err=%v", res, err)
+	}
+
+	// Async 202 and Async 200 empty body
+	handler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) }
+	if res, err := send("https://cb.example/mdn", true); err != nil || !res.AsyncMDN {
+		t.Fatalf("async 202 branch: res=%+v err=%v", res, err)
+	}
+	handler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }
+	if res, err := send("https://cb.example/mdn", true); err != nil || !res.AsyncMDN {
+		t.Fatalf("async 200 empty branch: res=%+v err=%v", res, err)
+	}
+
+	// Sync 200 empty body (when MDN requested vs not requested)
+	if res, err := send("", true); err != nil || res.Delivered {
+		t.Fatalf("expected failure on empty body when signed MDN requested: %+v", res)
+	}
+	if res, err := send("", false); err != nil || !res.Delivered {
+		t.Fatalf("expected delivery on empty body when unsigned/optional MDN: %+v err=%v", res, err)
+	}
+
+	// Sync MDN negative disposition, wrong Message-ID, missing sig, wrong MIC
+	buildReplyMDN := func(origID, disp, mic string, sign bool) (string, []byte) {
+		ct, b, _ := BuildMDN(MDNOptions{
+			AS2From: "STN", AS2To: "SND", OriginalMessageID: origID,
+			Disposition: disp, ReceivedContentMIC: mic, Sign: sign, Cert: station.Cert, PrivateKey: station.Key,
+		})
+		return ct, b
+	}
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		ct, b := buildReplyMDN(r.Header.Get("Message-ID"), "processed/Error: decryption-failed", "", true)
+		w.Header().Set("Content-Type", ct)
+		_, _ = w.Write(b)
+	}
+	if res, err := send("", true); err != nil || res.Delivered || !strings.Contains(res.FailureReason, "negative MDN") {
+		t.Fatalf("negative MDN branch: res=%+v err=%v", res, err)
+	}
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		ct, b := buildReplyMDN("<wrong-id@example>", "processed", "abc=, sha-256", true)
+		w.Header().Set("Content-Type", ct)
+		_, _ = w.Write(b)
+	}
+	if res, err := send("", true); err != nil || res.Delivered || !strings.Contains(res.FailureReason, "Original-Message-ID") {
+		t.Fatalf("wrong Message-ID branch: res=%+v err=%v", res, err)
+	}
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		ct, b := buildReplyMDN(r.Header.Get("Message-ID"), "processed", "abc=, sha-256", false)
+		w.Header().Set("Content-Type", ct)
+		_, _ = w.Write(b)
+	}
+	if res, err := send("", true); err != nil || res.Delivered || !strings.Contains(res.FailureReason, "signature missing") {
+		t.Fatalf("unsigned MDN rejection branch: res=%+v err=%v", res, err)
+	}
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		ct, b := buildReplyMDN(r.Header.Get("Message-ID"), "processed", "wrong=, sha-256", true)
+		w.Header().Set("Content-Type", ct)
+		_, _ = w.Write(b)
+	}
+	if res, err := send("", true); err != nil || res.Delivered || !strings.Contains(res.FailureReason, "Received-Content-MIC") {
+		t.Fatalf("wrong MIC branch: res=%+v err=%v", res, err)
+	}
+
+	// 4. ProcessInbound policy, header, and error branches.
+	if _, err := ProcessInbound(InboundRequest{Headers: make(http.Header)}); err == nil {
+		t.Fatal("expected error for missing AS2 headers")
+	}
+	plainHdrs := make(http.Header)
+	plainHdrs.Set("AS2-From", "SND")
+	plainHdrs.Set("AS2-To", "WRONG-TO")
+	plainHdrs.Set("Message-ID", "<p1@example>")
+	plainHdrs.Set("Disposition-Notification-To", "SND")
+	if res, err := ProcessInbound(InboundRequest{Headers: plainHdrs, ExpectedAS2To: "RIGHT-TO", StationCert: station.Cert, StationKey: station.Key}); err != nil || res.Disposition != "processed/Error: authentication-failed" {
+		t.Fatalf("ExpectedAS2To mismatch: res=%+v err=%v", res, err)
+	}
+	plainHdrs.Set("AS2-To", "RIGHT-TO")
+	plainHdrs.Set("Content-Type", "application/edi-x12")
+	if res, err := ProcessInbound(InboundRequest{Headers: plainHdrs, RawBody: []byte(sampleX12850), ExpectedAS2To: "RIGHT-TO", RequireEncrypted: true}); err != nil || res.Disposition != "processed/Error: insufficient-message-security" {
+		t.Fatalf("RequireEncrypted policy check: res=%+v err=%v", res, err)
+	}
+	if res, err := ProcessInbound(InboundRequest{Headers: plainHdrs, RawBody: []byte(sampleX12850), ExpectedAS2To: "RIGHT-TO", RequireSigned: true}); err != nil || res.Disposition != "processed/Error: insufficient-message-security" {
+		t.Fatalf("RequireSigned policy check: res=%+v err=%v", res, err)
+	}
+	plainHdrs.Set("Content-Transfer-Encoding", "base64")
+	if res, err := ProcessInbound(InboundRequest{Headers: plainHdrs, RawBody: []byte("!!!invalid-base64!!!"), LoopbackMode: true}); err != nil || !strings.Contains(res.Disposition, "unexpected-processing-error") {
+		t.Fatalf("bad inner CTE branch: res=%+v err=%v", res, err)
+	}
+
+	// 5. Miscellaneous helper coverage: IsCompressedCMS, IsEnvelopedCMS, VerifyOpaqueCMS, ComputeMIC, IsErrorDisposition.
+	if IsCompressedCMS([]byte{0x01}) || IsEnvelopedCMS([]byte{0x01}) || !IsErrorDisposition("") {
+		t.Fatal("unexpected CMS/disposition predicate result")
+	}
+	if _, vr := VerifyOpaqueCMS([]byte{0x01, 0x02}, station.Cert); vr.Verified {
+		t.Fatal("expected VerifyOpaqueCMS failure on bad DER")
+	}
+	if _, err := ComputeMIC([]byte("abc"), "sha-384"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ComputeMIC([]byte("abc"), "md5"); err == nil {
+		t.Fatal("expected unsupported MIC algorithm error")
+	}
+	if _, _, err := DecompressCMS([]byte{0x01}, 0, 0); err == nil {
+		t.Fatal("expected DecompressCMS error on invalid BER")
 	}
 }

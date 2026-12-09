@@ -15,6 +15,7 @@ import (
 
 	"github.com/dnoe/as2send/internal/certs"
 	"github.com/dnoe/as2send/pkg/as2"
+	"github.com/dnoe/as2send/pkg/conformance"
 )
 
 func TestVersionAndHelp(t *testing.T) {
@@ -453,5 +454,90 @@ func TestCompiledBinaryEndToEnd(t *testing.T) {
 	x12Out, err := exec.Command(binPath, "x12", filepath.Join("..", "..", "testdata", "sample_810.edi"), "--json").CombinedOutput()
 	if err != nil || !strings.Contains(string(x12Out), "INV-2026-100") {
 		t.Fatalf("binary x12 failed: %v %s", err, string(x12Out))
+	}
+}
+
+func TestConformanceCLI(t *testing.T) {
+	dir := t.TempDir()
+	station, _ := certs.GenerateRSACertPair("cli-conf-station", 30)
+	sender, _ := certs.GenerateRSACertPair("cli-conf-sender", 30)
+	partnerCertPath := filepath.Join(dir, "station.pem")
+	senderCertPath := filepath.Join(dir, "sender.pem")
+	senderKeyPath := filepath.Join(dir, "sender.key")
+	_ = os.WriteFile(partnerCertPath, station.CertPEM, 0644)
+	_ = os.WriteFile(senderCertPath, sender.CertPEM, 0644)
+	_ = os.WriteFile(senderKeyPath, sender.KeyPEM, 0600)
+
+	var corrupt bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		res, err := as2.ProcessInbound(as2.InboundRequest{
+			Headers: r.Header, RawBody: raw, StationCert: station.Cert, StationKey: station.Key, LoopbackMode: true,
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", res.MDNContentType)
+		w.WriteHeader(http.StatusOK)
+		if corrupt {
+			_, _ = w.Write([]byte("corrupt"))
+			return
+		}
+		_, _ = w.Write(res.MDNBody)
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	// Invalid usage checks -> exit 2.
+	for _, args := range [][]string{
+		{"conformance", "--bogus-flag"},
+		{"conformance", "--cert", senderCertPath},
+		{"conformance", "--url", srv.URL},
+		{"conformance", "--url", srv.URL, "--to", "ST", "--partner-cert", filepath.Join(dir, "missing.pem")},
+		{"conformance", "--url", srv.URL, "--to", "ST", "--partner-cert", partnerCertPath, "--cert", filepath.Join(dir, "missing.pem"), "--key", senderKeyPath},
+		{"conformance", "--url", srv.URL, "--to", "ST", "--partner-cert", partnerCertPath, "--filter", "[invalid"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(args, nil, &out, &errBuf); code != 2 {
+			t.Fatalf("args %v exit=%d want 2 stderr=%s", args, code, errBuf.String())
+		}
+	}
+
+	// Passing direct run with --json.
+	out.Reset()
+	errBuf.Reset()
+	code := run([]string{
+		"conformance",
+		"--url", srv.URL,
+		"--to", "ST-CONF",
+		"--partner-cert", partnerCertPath,
+		"--cert", senderCertPath,
+		"--key", senderKeyPath,
+		"--filter", "^aes256_sha256_x12_850$",
+		"--json",
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("conformance json exit=%d stderr=%s", code, errBuf.String())
+	}
+	var rep conformance.Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Passed != 1 || rep.Failed != 0 {
+		t.Fatalf("unexpected conformance report JSON: %s err=%v", out.String(), err)
+	}
+
+	// Failing run -> exit 1 + table format.
+	corrupt = true
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"conformance",
+		"--url", srv.URL,
+		"--to", "ST-CONF",
+		"--partner-cert", partnerCertPath,
+		"--filter", "^aes256_sha256_x12_850$",
+	}, nil, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "FAIL") {
+		t.Fatalf("expected failure exit=1 and FAIL table, got exit=%d out=%s", code, out.String())
 	}
 }

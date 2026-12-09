@@ -123,3 +123,54 @@ func BenchmarkParseSummary(b *testing.B) {
 		}
 	}
 }
+
+func TestSynthesize997(t *testing.T) {
+	if got := Synthesize997(nil); got != "" {
+		t.Fatalf("expected empty string for nil summary, got %q", got)
+	}
+
+	sum, ok := ParseSummary([]byte(testSample850))
+	if !ok {
+		t.Fatal("ParseSummary failed")
+	}
+	ackRaw := Synthesize997(sum)
+	ackSum, ok := ParseSummary([]byte(ackRaw))
+	if !ok {
+		t.Fatalf("ParseSummary on generated 997 failed:\n%s", ackRaw)
+	}
+	if len(ackSum.Warnings) > 0 {
+		t.Fatalf("Synthesize997 generated warnings: %v\n%s", ackSum.Warnings, ackRaw)
+	}
+	if ackSum.ISA.SenderID != "AS2SENDDEMO" || ackSum.ISA.ReceiverID != "ACMEPARTNER" {
+		t.Fatalf("expected swapped ISA IDs, got sender=%q receiver=%q", ackSum.ISA.SenderID, ackSum.ISA.ReceiverID)
+	}
+	if len(ackSum.Transactions) != 1 || ackSum.Transactions[0].SetID != "997" {
+		t.Fatalf("expected ST 997, got %+v", ackSum.Transactions)
+	}
+
+	edge := &Summary{
+		ISA: ISAEnvelope{
+			SenderQual:     "1",
+			SenderID:       "VERYLONGSENDERIDENTIFIER",
+			ReceiverQual:   "9",
+			ReceiverID:     "SHORT",
+			ControlNumber:  "42",
+			ControlVersion: "bad",
+			UsageIndicator: "",
+		},
+		Transactions: []TransactionSet{{SetID: ""}},
+	}
+	edgeAck := Synthesize997(edge)
+	edgeParsed, ok := ParseSummary([]byte(edgeAck))
+	if !ok || edgeParsed.ISA.ControlVersion != "00501" || edgeParsed.ISA.ControlNumber != "000000042" {
+		t.Fatalf("unexpected edge Synthesize997 parse: ok=%v sum=%+v", ok, edgeParsed)
+	}
+	longCtrl := &Summary{
+		ISA: ISAEnvelope{
+			ControlNumber: "1234567890123",
+		},
+	}
+	if got := Synthesize997(longCtrl); !strings.Contains(got, "*123456789*0*P*>~") {
+		t.Fatalf("expected truncated 9-digit ISA control number, got %s", got)
+	}
+}

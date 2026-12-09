@@ -18,6 +18,7 @@ import (
 
 	"github.com/dnoe/as2send/internal/certs"
 	"github.com/dnoe/as2send/pkg/as2"
+	"github.com/dnoe/as2send/pkg/conformance"
 	"github.com/dnoe/as2send/pkg/x12"
 )
 
@@ -51,6 +52,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdSend(args[1:], stdin, stdout, stderr)
 	case "loopback":
 		return cmdLoopback(args[1:], stdin, stdout, stderr)
+	case "conformance":
+		return cmdConformance(args[1:], stdout, stderr)
 	case "mic":
 		return cmdMIC(args[1:], stdin, stdout, stderr)
 	case "verify-mdn":
@@ -83,8 +86,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `as2send — Open-source RFC 4130 AS2 EDI CLI & interop toolkit (https://as2hook.dev)
 
 Usage:
-  as2send send       --url <url> --to <as2_to> [--partner-cert <pem>] [--file <edi | ->] [flags]
-  as2send loopback   [--host https://as2hook.dev] [--file <edi | ->] [--compress] [--inject-lf] [--json]
+  as2send send        --url <url> --to <as2_to> [--partner-cert <pem>] [--file <edi | ->] [flags]
+  as2send loopback    [--host https://as2hook.dev] [--file <edi | ->] [--compress] [--inject-lf] [--json]
+  as2send conformance [--host https://as2hook.dev] [--url <url> --to <as2_to> --partner-cert <pem>] [--filter <regex>] [--json]
   as2send mic        <file | -> [--alg sha-256|sha-1] [--strict-crlf] [--json]
   as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--json]
   as2send x12        <file | -> [--json]
@@ -460,6 +464,78 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printSendSummary(stdout, res, "")
 	}
 	return evaluateOutboundExit(res)
+}
+
+func cmdConformance(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("conformance", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", conformance.DefaultHost, "Loopback host base URL")
+	directURL := fs.String("url", "", "Direct RFC 4130 receiver URL (skips loopback-only vectors)")
+	as2To := fs.String("to", "", "AS2-To identifier (required with --url)")
+	as2From := fs.String("from", "AS2SEND-CONFORMANCE", "Default AS2-From identifier")
+	partnerCertPath := fs.String("partner-cert", "", "Recipient PEM certificate path (required with --url)")
+	certPath := fs.String("cert", "", "Optional sender PEM certificate (ephemeral generated if omitted)")
+	keyPath := fs.String("key", "", "Optional sender PEM private key")
+	filter := fs.String("filter", "", "Optional regex matching vector IDs to run")
+	timeout := fs.Duration("timeout", 60*time.Second, "Overall HTTP timeout")
+	jsonOut := fs.Bool("json", false, "Output structured JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if (*certPath == "") != (*keyPath == "") {
+		fmt.Fprintln(stderr, "error: --cert and --key must both be provided together")
+		return 2
+	}
+
+	cfg := conformance.Config{
+		Host:      *host,
+		DirectURL: *directURL,
+		AS2To:     *as2To,
+		AS2From:   *as2From,
+		Filter:    *filter,
+		Timeout:   *timeout,
+	}
+
+	if *certPath != "" {
+		c, k, err := certs.LoadCertAndKey(*certPath, *keyPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "load sender cert/key: %v\n", err)
+			return 2
+		}
+		cfg.SenderCert, cfg.SenderKey = c, k
+	}
+
+	if strings.TrimSpace(*directURL) != "" {
+		if strings.TrimSpace(*as2To) == "" || strings.TrimSpace(*partnerCertPath) == "" {
+			fmt.Fprintln(stderr, "usage: as2send conformance --url <url> --to <as2_to> --partner-cert <pem>")
+			return 2
+		}
+		pemBytes, err := os.ReadFile(*partnerCertPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "read partner cert: %v\n", err)
+			return 2
+		}
+		cfg.PartnerCertPEM = pemBytes
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	rep, err := conformance.Run(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "conformance suite error: %v\n", err)
+		return 2
+	}
+
+	if *jsonOut {
+		writeJSON(stdout, rep)
+	} else {
+		conformance.FormatTable(stdout, rep)
+	}
+	if rep.Failed > 0 {
+		return 1
+	}
+	return 0
 }
 
 func cmdMIC(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

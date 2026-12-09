@@ -6,7 +6,7 @@
 
 Official open-source (MIT) RFC 4130 AS2 EDI CLI, interop diagnostic harness, and Go library companion for **[as2hook.dev](https://as2hook.dev)** — the serverless AS2-to-Webhook & X12 JSON bridge for Walmart GEM, Amazon Vendor Central, DSCSA, and 3PL integrations.
 
-Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `DES-CBC`), detached `SignedData` (`SHA-256` / `SHA-1`), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, and X12 `ISA/GS/ST` inspection.
+Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `3DES-CBC`), detached `SignedData` (`SHA-256`, `SHA-384`, `SHA-512`, `SHA-1`), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, X12 `ISA/GS/ST` inspection, and a 20-vector RFC 4130 golden conformance suite.
 
 **[as2hook.dev](https://as2hook.dev)** · **[Live Loopback Sandbox (No Signup)](https://as2hook.dev/#sandbox)** · **[Tenant Portal](https://as2hook.dev/app)**
 
@@ -81,6 +81,27 @@ as2send x12 testdata/sample_850.edi --json
 ```bash
 as2send keygen --cn my-as2-station --days 730 --out-cert station.pem --out-key station.key
 as2send cert-info station.pem
+```
+
+### 7. `conformance` — 20-Vector RFC 4130 Golden Interop Suite
+
+Runs 20 embedded RFC 4130 golden inputs & expected outputs covering `AES-256-CBC`, `AES-128-CBC`, `3DES-CBC`, `SHA-256/384/512/1`, RFC 3274 Zlib compression, quoted `AS2-From` headers, base64 inner `Content-Transfer-Encoding`, multi-interchange non-standard X12 delimiters, certless `SignedData`, bare-LF CRLF violation detection, tampered signatures, unsupported critical `Disposition-Notification-Options`, and live SSE diagnostics:
+
+```bash
+# Run all 20 vectors against live as2hook.dev (creates an ephemeral loopback session, no signup needed)
+as2send conformance --host https://as2hook.dev
+
+# Run against a local or staging instance
+as2send conformance --host http://127.0.0.1:8080 --filter "bare_lf|3des"
+
+# Run the 18 wire-level vectors directly against any third-party RFC 4130 AS2 receiver
+as2send conformance --url https://partner.example/as2 --to PARTNER-ID --partner-cert partner.pem --json
+```
+
+You can also run the conformance suite via `go test`:
+
+```bash
+AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/conformance
 ```
 
 ## Go Library Usage
