@@ -1,0 +1,181 @@
+package certs
+
+import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"math"
+	"math/big"
+	"os"
+	"time"
+)
+
+// CertPair holds an X.509 certificate, RSA-2048 private key, and their PEM encodings.
+type CertPair struct {
+	Cert    *x509.Certificate
+	Key     *rsa.PrivateKey
+	CertPEM []byte
+	KeyPEM  []byte
+}
+
+// CertInfo describes an X.509 certificate in JSON-friendly form.
+type CertInfo struct {
+	Subject           string    `json:"subject"`
+	CommonName        string    `json:"common_name"`
+	Issuer            string    `json:"issuer"`
+	Serial            string    `json:"serial"`
+	NotBefore         time.Time `json:"not_before"`
+	NotAfter          time.Time `json:"not_after"`
+	DaysRemaining     int       `json:"days_remaining"`
+	Expired           bool      `json:"expired"`
+	KeyType           string    `json:"key_type"`
+	KeyBits           int       `json:"key_bits"`
+	SHA256Fingerprint string    `json:"sha256_fingerprint"`
+}
+
+// GenerateRSACertPair generates a self-signed RSA-2048 SHA-256 certificate pair for AS2 stations/partners.
+func GenerateRSACertPair(commonName string, validDays int) (*CertPair, error) {
+	if commonName == "" {
+		commonName = "as2-station"
+	}
+	if validDays <= 0 {
+		validDays = 365
+	}
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Add(-5 * time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   commonName,
+			Organization: []string{"as2send"},
+		},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Duration(validDays) * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return &CertPair{
+		Cert:    cert,
+		Key:     priv,
+		CertPEM: certPEM,
+		KeyPEM:  keyPEM,
+	}, nil
+}
+
+// CertFingerprint returns the SHA-256 hex fingerprint of an X.509 certificate.
+func CertFingerprint(cert *x509.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// LoadCertBytes parses an X.509 certificate from PEM-encoded bytes.
+func LoadCertBytes(raw []byte) (*x509.Certificate, error) {
+	blk, _ := pem.Decode(raw)
+	if blk == nil {
+		return nil, fmt.Errorf("no PEM block found")
+	}
+	return x509.ParseCertificate(blk.Bytes)
+}
+
+// LoadCert reads and parses a PEM-encoded X.509 certificate from disk.
+func LoadCert(path string) (*x509.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := LoadCertBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cert, nil
+}
+
+// LoadCertAndKey reads a PEM-encoded X.509 certificate and PKCS#8 or PKCS#1 private key.
+func LoadCertAndKey(certPath, keyPath string) (*x509.Certificate, crypto.PrivateKey, error) {
+	cert, err := LoadCert(certPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	blk, _ := pem.Decode(raw)
+	if blk == nil {
+		return nil, nil, fmt.Errorf("no PEM block in %s", keyPath)
+	}
+	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		k, err = x509.ParsePKCS1PrivateKey(blk.Bytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse private key %s: %w", keyPath, err)
+		}
+	}
+	return cert, k, nil
+}
+
+// InspectCert extracts structured metadata from a parsed X.509 certificate.
+func InspectCert(cert *x509.Certificate) CertInfo {
+	if cert == nil {
+		return CertInfo{}
+	}
+	now := time.Now().UTC()
+	rem := cert.NotAfter.Sub(now)
+	days := int(math.Floor(rem.Hours() / 24))
+	keyType := cert.PublicKeyAlgorithm.String()
+	keyBits := 0
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		keyType = "RSA"
+		keyBits = pub.N.BitLen()
+	case *ecdsa.PublicKey:
+		keyType = "ECDSA"
+		keyBits = pub.Curve.Params().BitSize
+	}
+	return CertInfo{
+		Subject:           cert.Subject.String(),
+		CommonName:        cert.Subject.CommonName,
+		Issuer:            cert.Issuer.String(),
+		Serial:            cert.SerialNumber.Text(16),
+		NotBefore:         cert.NotBefore.UTC(),
+		NotAfter:          cert.NotAfter.UTC(),
+		DaysRemaining:     days,
+		Expired:           now.After(cert.NotAfter),
+		KeyType:           keyType,
+		KeyBits:           keyBits,
+		SHA256Fingerprint: CertFingerprint(cert),
+	}
+}

@@ -1,0 +1,110 @@
+# `as2send`
+
+[![CI](https://github.com/dnoe/as2send/actions/workflows/ci.yml/badge.svg)](https://github.com/dnoe/as2send/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/dnoe/as2send.svg)](https://pkg.go.dev/github.com/dnoe/as2send)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Official open-source (MIT) RFC 4130 AS2 EDI CLI, interop diagnostic harness, and Go library companion for **[as2hook.dev](https://as2hook.dev)** — the serverless AS2-to-Webhook & X12 JSON bridge for Walmart GEM, Amazon Vendor Central, DSCSA, and 3PL integrations.
+
+Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `DES-CBC`), detached `SignedData` (`SHA-256` / `SHA-1`), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, and X12 `ISA/GS/ST` inspection.
+
+**[as2hook.dev](https://as2hook.dev)** · **[Live Loopback Sandbox (No Signup)](https://as2hook.dev/#sandbox)** · **[Tenant Portal](https://as2hook.dev/app)**
+
+## Installation
+
+```bash
+go install github.com/dnoe/as2send/cmd/as2send@latest
+```
+
+Prebuilt Linux, macOS, and Windows binaries are also published on [GitHub Releases](https://github.com/dnoe/as2send/releases). Or build from source:
+
+```bash
+go build -o as2send ./cmd/as2send
+```
+
+## Subcommands
+
+### 1. `loopback` — One-Command Live AS2 Interop Test
+
+Allocates a free ephemeral loopback station on [as2hook.dev](https://as2hook.dev/#sandbox), downloads its X.509 public cert, transmits a real encrypted & signed X12 `850` Purchase Order, and verifies the returned cryptographic MDN receipt.
+
+```bash
+as2send loopback
+as2send loopback --compress --hash sha-256 --cipher aes256-cbc
+as2send loopback --inject-lf   # Reproduce & diagnose bare-LF CRLF MIC mismatches
+```
+
+### 2. `send` — Transmit RFC 4130 AS2 Messages
+
+Sends an S/MIME encrypted, signed, and optionally RFC 3274 compressed payload over HTTP/HTTPS and verifies the synchronous MDN disposition and `Received-Content-MIC`.
+
+```bash
+as2send send \
+  --url https://api.as2hook.dev/loop/LOOP-8F2A \
+  --from MY-PARTNER \
+  --to LOOP-8F2A \
+  --partner-cert station.pem \
+  --cert sender.pem \
+  --key sender.key \
+  --file testdata/sample_850.edi \
+  --compress \
+  --save-mdn receipt.mdn
+```
+
+Flag-first invocation (`as2send --url ... --to ... --partner-cert ...`) is also supported for direct CLI scripts, and `--file -` reads from stdin.
+
+### 3. `mic` — Compute Dual Wire & Canonical CRLF MIC
+
+Pinpoints the #1 AS2 interoperability bug (clients normalizing `\r\n` to bare `\n` before signing or hashing Part 1):
+
+```bash
+as2send mic payload.mime
+as2send mic payload.mime --alg sha-256 --strict-crlf --json
+```
+
+### 4. `verify-mdn` — Parse & Cryptographically Verify MDN Receipts
+
+Verifies detached PKCS#7 MDN signatures (`--partner-cert`), checks `Disposition`, and compares `Received-Content-MIC` against `--expected-mic`:
+
+```bash
+as2send verify-mdn receipt.mdn --partner-cert station.pem --expected-mic "<base64>, sha-256"
+```
+
+### 5. `x12` — Inspect ANSI X12 `ISA / GS / ST` Envelopes
+
+```bash
+as2send x12 testdata/sample_850.edi --json
+```
+
+### 6. `keygen` & `cert-info` — RSA-2048 AS2 Certificate Utilities
+
+```bash
+as2send keygen --cn my-as2-station --days 730 --out-cert station.pem --out-key station.key
+as2send cert-info station.pem
+```
+
+## Go Library Usage
+
+Import `github.com/dnoe/as2send/pkg/as2` and `github.com/dnoe/as2send/pkg/x12` directly in Go services:
+
+```go
+import (
+    "github.com/dnoe/as2send/pkg/as2"
+    "github.com/dnoe/as2send/pkg/x12"
+)
+```
+
+Key primitives include `as2.ExtractSignedParts` (verbatim raw MIME boundary slicer that never re-serializes headers through `net/mail`), `as2.ComputeDualMIC`, `as2.BuildOutbound`, `as2.SendOutbound`, `as2.ProcessInbound`, `as2.BuildMDN`, `as2.ParseMDN`, `as2.CompressCMS` / `as2.DecompressCMS`, and `x12.ParseSummary`.
+
+## Testing & Verification
+
+```bash
+go vet ./...
+go test -count=1 -race -cover ./...
+go test -run=^$ -fuzz=FuzzExtractSignedParts -fuzztime=5s ./pkg/as2
+go test -run=^$ -bench=. ./...
+```
+
+---
+
+Built by Dan Noé ([isomerica.net](https://isomerica.net)) as the open-source companion CLI to [as2hook.dev](https://as2hook.dev).

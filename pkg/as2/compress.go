@@ -1,0 +1,208 @@
+package as2
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/asn1"
+	"errors"
+	"fmt"
+	"io"
+)
+
+var (
+	OIDCMSData           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+	OIDCMSCompressedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 9}
+	OIDZlibCompress      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 3, 8}
+
+	ErrNotCompressedCMS = errors.New("as2: payload is not RFC 3274 CMS CompressedData")
+	ErrCompressionBomb  = errors.New("as2: decompressed payload exceeds compression bomb limit")
+)
+
+const (
+	DefaultMaxCompressRatio = 25
+	DefaultMaxDecompBytes   = 64 * 1024 * 1024 // 64 MiB
+)
+
+type CompressionStats struct {
+	CompressedBytes   int64   `json:"compressed_bytes"`
+	DecompressedBytes int64   `json:"decompressed_bytes"`
+	Ratio             float64 `json:"ratio"`
+}
+
+type cmsContentInfo struct {
+	ContentType asn1.ObjectIdentifier
+	Content     asn1.RawValue `asn1:"explicit,tag:0"`
+}
+
+type cmsAlgorithmIdentifier struct {
+	Algorithm  asn1.ObjectIdentifier
+	Parameters asn1.RawValue `asn1:"optional"`
+}
+
+type cmsCompressedData struct {
+	Version              int
+	CompressionAlgorithm cmsAlgorithmIdentifier
+	EncapContentInfo     cmsEncapsulatedContentInfo
+}
+
+type cmsEncapsulatedContentInfo struct {
+	EContentType asn1.ObjectIdentifier
+	EContent     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+}
+
+// IsCompressedCMS inspects the outer ASN.1 ContentInfo OID without decompressing.
+func IsCompressedCMS(der []byte) bool {
+	if len(der) < 4 || der[0] != 0x30 {
+		return false
+	}
+	var ci cmsContentInfo
+	if _, err := asn1.Unmarshal(der, &ci); err != nil {
+		return false
+	}
+	return ci.ContentType.Equal(OIDCMSCompressedData)
+}
+
+// CompressCMS wraps plaintext inside an RFC 3274 CMS CompressedData ContentInfo using zlib.
+func CompressCMS(plaintext []byte) ([]byte, error) {
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	if _, err := zw.Write(plaintext); err != nil {
+		_ = zw.Close()
+		return nil, fmt.Errorf("zlib compress: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("zlib close: %w", err)
+	}
+
+	octetBytes, err := asn1.Marshal(zbuf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	compData := cmsCompressedData{
+		Version: 0,
+		CompressionAlgorithm: cmsAlgorithmIdentifier{
+			Algorithm: OIDZlibCompress,
+		},
+		EncapContentInfo: cmsEncapsulatedContentInfo{
+			EContentType: OIDCMSData,
+			EContent: asn1.RawValue{
+				Class:      asn1.ClassContextSpecific,
+				Tag:        0,
+				IsCompound: true,
+				Bytes:      octetBytes,
+			},
+		},
+	}
+	compDER, err := asn1.Marshal(compData)
+	if err != nil {
+		return nil, fmt.Errorf("marshal compressedData: %w", err)
+	}
+	ci := cmsContentInfo{
+		ContentType: OIDCMSCompressedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      compDER,
+		},
+	}
+	return asn1.Marshal(ci)
+}
+
+// DecompressCMS parses an RFC 3274 CMS CompressedData DER blob and inflates its zlib stream,
+// enforcing both a maximum output byte limit and a compression ratio bomb cap (default 25x).
+func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, CompressionStats, error) {
+	if maxRatio <= 0 {
+		maxRatio = DefaultMaxCompressRatio
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDecompBytes
+	}
+
+	var ci cmsContentInfo
+	if _, err := asn1.Unmarshal(der, &ci); err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("%w: %v", ErrNotCompressedCMS, err)
+	}
+	if !ci.ContentType.Equal(OIDCMSCompressedData) {
+		return nil, CompressionStats{}, fmt.Errorf("%w: OID %v", ErrNotCompressedCMS, ci.ContentType)
+	}
+
+	var cd cmsCompressedData
+	if _, err := asn1.Unmarshal(ci.Content.Bytes, &cd); err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("parse compressedData: %w", err)
+	}
+	if !cd.CompressionAlgorithm.Algorithm.Equal(OIDZlibCompress) {
+		return nil, CompressionStats{}, fmt.Errorf("unsupported CMS compression OID %v", cd.CompressionAlgorithm.Algorithm)
+	}
+
+	zBytes, err := extractOctetString(cd.EncapContentInfo.EContent.Bytes)
+	if err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("extract compressed eContent: %w", err)
+	}
+
+	zr, err := zlib.NewReader(bytes.NewReader(zBytes))
+	if err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("zlib open: %w", err)
+	}
+	defer zr.Close()
+
+	compLen := int64(len(zBytes))
+	if compLen < 1 {
+		compLen = 1
+	}
+	ratioCap := compLen * int64(maxRatio)
+	effectiveLimit := maxBytes
+	if ratioCap > 0 && ratioCap < effectiveLimit {
+		effectiveLimit = ratioCap
+	}
+
+	limited := io.LimitReader(zr, effectiveLimit+1)
+	out, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("zlib read: %w", err)
+	}
+	if int64(len(out)) > effectiveLimit {
+		return nil, CompressionStats{
+			CompressedBytes:   compLen,
+			DecompressedBytes: int64(len(out)),
+			Ratio:             float64(len(out)) / float64(compLen),
+		}, fmt.Errorf("%w: exceeded %dx ratio / %d bytes limit (compressed=%d)", ErrCompressionBomb, maxRatio, effectiveLimit, compLen)
+	}
+
+	return out, CompressionStats{
+		CompressedBytes:   compLen,
+		DecompressedBytes: int64(len(out)),
+		Ratio:             float64(len(out)) / float64(compLen),
+	}, nil
+}
+
+// extractOctetString handles both primitive OCTET STRING and BER/DER constructed OCTET STRING chunks.
+func extractOctetString(raw []byte) ([]byte, error) {
+	var rv asn1.RawValue
+	rest, err := asn1.Unmarshal(raw, &rv)
+	if err != nil {
+		return nil, err
+	}
+	_ = rest
+	if rv.Class != asn1.ClassUniversal || rv.Tag != asn1.TagOctetString {
+		return nil, fmt.Errorf("expected OCTET STRING, got class=%d tag=%d", rv.Class, rv.Tag)
+	}
+	if !rv.IsCompound {
+		return rv.Bytes, nil
+	}
+	var buf bytes.Buffer
+	inner := rv.Bytes
+	for len(inner) > 0 {
+		var chunk asn1.RawValue
+		next, err := asn1.Unmarshal(inner, &chunk)
+		if err != nil {
+			return nil, err
+		}
+		if chunk.Tag != asn1.TagOctetString {
+			return nil, fmt.Errorf("constructed octet string child tag=%d", chunk.Tag)
+		}
+		buf.Write(chunk.Bytes)
+		inner = next
+	}
+	return buf.Bytes(), nil
+}
