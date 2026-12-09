@@ -19,8 +19,9 @@ var (
 )
 
 const (
-	DefaultMaxCompressRatio = 25
-	DefaultMaxDecompBytes   = 64 * 1024 * 1024 // 64 MiB
+	DefaultMaxCompressRatio   = 100
+	DefaultMinRatioFloorBytes = 8 * 1024 * 1024  // 8 MiB floor before ratio caps trigger
+	DefaultMaxDecompBytes     = 64 * 1024 * 1024 // 64 MiB
 )
 
 type CompressionStats struct {
@@ -50,13 +51,18 @@ type cmsEncapsulatedContentInfo struct {
 	EContent     asn1.RawValue `asn1:"explicit,optional,tag:0"`
 }
 
-// IsCompressedCMS inspects the outer ASN.1 ContentInfo OID without decompressing.
+// IsCompressedCMS inspects the outer ASN.1 ContentInfo OID without decompressing,
+// accepting both DER and BER indefinite-length inputs.
 func IsCompressedCMS(der []byte) bool {
 	if len(der) < 4 || der[0] != 0x30 {
 		return false
 	}
+	norm, err := berToDER(der)
+	if err != nil {
+		return false
+	}
 	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(der, &ci); err != nil {
+	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return false
 	}
 	return ci.ContentType.Equal(OIDCMSCompressedData)
@@ -109,18 +115,26 @@ func CompressCMS(plaintext []byte) ([]byte, error) {
 	return asn1.Marshal(ci)
 }
 
-// DecompressCMS parses an RFC 3274 CMS CompressedData DER blob and inflates its zlib stream,
-// enforcing both a maximum output byte limit and a compression ratio bomb cap (default 25x).
+// DecompressCMS parses an RFC 3274 CMS CompressedData DER/BER blob and inflates its zlib stream,
+// enforcing both a maximum output byte limit and a compression ratio bomb cap.
+// When maxRatio <= 0, the default policy applies a 4 MiB floor and 100x ratio cap bounded by maxBytes
+// so highly compressible X12 856 / EPCIS XML files succeed cleanly.
 func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, CompressionStats, error) {
-	if maxRatio <= 0 {
+	explicitRatio := maxRatio > 0
+	if !explicitRatio {
 		maxRatio = DefaultMaxCompressRatio
 	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDecompBytes
 	}
 
+	norm, err := berToDER(der)
+	if err != nil {
+		return nil, CompressionStats{}, fmt.Errorf("%w: %v", ErrNotCompressedCMS, err)
+	}
+
 	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(der, &ci); err != nil {
+	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return nil, CompressionStats{}, fmt.Errorf("%w: %v", ErrNotCompressedCMS, err)
 	}
 	if !ci.ContentType.Equal(OIDCMSCompressedData) {
@@ -151,6 +165,9 @@ func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, Compressio
 		compLen = 1
 	}
 	ratioCap := compLen * int64(maxRatio)
+	if !explicitRatio && ratioCap < DefaultMinRatioFloorBytes {
+		ratioCap = DefaultMinRatioFloorBytes
+	}
 	effectiveLimit := maxBytes
 	if ratioCap > 0 && ratioCap < effectiveLimit {
 		effectiveLimit = ratioCap
@@ -178,12 +195,13 @@ func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, Compressio
 
 // extractOctetString handles both primitive OCTET STRING and BER/DER constructed OCTET STRING chunks.
 func extractOctetString(raw []byte) ([]byte, error) {
+	if norm, err := berToDER(raw); err == nil {
+		raw = norm
+	}
 	var rv asn1.RawValue
-	rest, err := asn1.Unmarshal(raw, &rv)
-	if err != nil {
+	if _, err := asn1.Unmarshal(raw, &rv); err != nil {
 		return nil, err
 	}
-	_ = rest
 	if rv.Class != asn1.ClassUniversal || rv.Tag != asn1.TagOctetString {
 		return nil, fmt.Errorf("expected OCTET STRING, got class=%d tag=%d", rv.Class, rv.Tag)
 	}

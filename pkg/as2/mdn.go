@@ -15,6 +15,7 @@ import (
 type MDNOptions struct {
 	AS2From            string
 	AS2To              string
+	MessageID          string
 	OriginalMessageID  string
 	ReceivedContentMIC string
 	Disposition        string // e.g. "processed" or "processed/Error: integrity-check-failed"
@@ -48,34 +49,44 @@ func randomBoundary(prefix string) string {
 
 // BuildMDN builds an RFC 4130 multipart/report MDN (optionally wrapped in multipart/signed).
 func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
-	if opts.Disposition == "" {
-		opts.Disposition = "processed"
+	disposition := sanitizeAS2HeaderValue(opts.Disposition)
+	if disposition == "" {
+		disposition = "processed"
 	}
-	if opts.ReportingUA == "" {
-		opts.ReportingUA = "as2send"
+	reportingUA := sanitizeAS2HeaderValue(opts.ReportingUA)
+	if reportingUA == "" {
+		reportingUA = "as2hook.dev"
 	}
-	if opts.HumanText == "" {
-		opts.HumanText = fmt.Sprintf("The AS2 message %s has been received and %s.", opts.OriginalMessageID, opts.Disposition)
-	}
+	origMsgID := sanitizeAS2HeaderValue(opts.OriginalMessageID)
+	quotedRecipient := QuoteAS2Name(UnquoteAS2Name(opts.AS2To))
+	receivedMIC := sanitizeAS2HeaderValue(opts.ReceivedContentMIC)
 
-	reportBoundary := randomBoundary("as2send_mdn")
+	humanText := opts.HumanText
+	if humanText == "" {
+		humanText = fmt.Sprintf("The AS2 message %s has been received and %s by as2hook.", origMsgID, disposition)
+	}
+	humanText = strings.ReplaceAll(strings.ReplaceAll(humanText, "\x00", ""), "\r\n", "\n")
+	humanText = strings.ReplaceAll(humanText, "\r", "\n")
+	humanText = strings.ReplaceAll(humanText, "\n", "\r\n")
+
+	reportBoundary := randomBoundary("as2hook_mdn")
 	var mdnReport bytes.Buffer
 	mdnReport.WriteString("--" + reportBoundary + "\r\n")
 	mdnReport.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	mdnReport.WriteString("Content-Transfer-Encoding: 7bit\r\n\r\n")
-	mdnReport.WriteString(strings.ReplaceAll(strings.ReplaceAll(opts.HumanText, "\r\n", "\n"), "\n", "\r\n"))
+	mdnReport.WriteString(humanText)
 	mdnReport.WriteString("\r\n")
 
 	mdnReport.WriteString("--" + reportBoundary + "\r\n")
 	mdnReport.WriteString("Content-Type: message/disposition-notification\r\n")
 	mdnReport.WriteString("Content-Transfer-Encoding: 7bit\r\n\r\n")
-	mdnReport.WriteString("Reporting-UA: " + opts.ReportingUA + "\r\n")
-	mdnReport.WriteString("Original-Recipient: rfc822; " + opts.AS2To + "\r\n")
-	mdnReport.WriteString("Final-Recipient: rfc822; " + opts.AS2To + "\r\n")
-	mdnReport.WriteString("Original-Message-ID: " + opts.OriginalMessageID + "\r\n")
-	mdnReport.WriteString("Disposition: automatic-action/MDN-sent-automatically; " + opts.Disposition + "\r\n")
-	if opts.ReceivedContentMIC != "" {
-		mdnReport.WriteString("Received-Content-MIC: " + opts.ReceivedContentMIC + "\r\n")
+	mdnReport.WriteString("Reporting-UA: " + reportingUA + "\r\n")
+	mdnReport.WriteString("Original-Recipient: rfc822; " + quotedRecipient + "\r\n")
+	mdnReport.WriteString("Final-Recipient: rfc822; " + quotedRecipient + "\r\n")
+	mdnReport.WriteString("Original-Message-ID: " + origMsgID + "\r\n")
+	mdnReport.WriteString("Disposition: automatic-action/MDN-sent-automatically; " + disposition + "\r\n")
+	if receivedMIC != "" {
+		mdnReport.WriteString("Received-Content-MIC: " + receivedMIC + "\r\n")
 	}
 	mdnReport.WriteString("--" + reportBoundary + "--\r\n")
 
@@ -100,7 +111,7 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	}
 	sigB64 := wrapBase6476(sigDER)
 
-	signedBoundary := randomBoundary("as2send_sig")
+	signedBoundary := randomBoundary("as2hook_sig")
 	var signed bytes.Buffer
 	signed.WriteString("--" + signedBoundary + "\r\n")
 	signed.Write(part1.Bytes())
@@ -115,8 +126,17 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	return signedCT, signed.Bytes(), nil
 }
 
+// IsErrorDisposition reports whether an RFC 4130 disposition string represents an error or failure.
+func IsErrorDisposition(disposition string) bool {
+	d := strings.ToLower(strings.TrimSpace(disposition))
+	if d == "" {
+		return true
+	}
+	return strings.Contains(d, "error:") || strings.Contains(d, "failure:") || strings.Contains(d, "/failed") || strings.Contains(d, "; failed") || strings.HasPrefix(d, "failed")
+}
+
 // ParseMDN parses a synchronous or asynchronous RFC 4130 MDN (signed or unsigned)
-// and verifies its detached PKCS#7 signature when signed.
+// and verifies its detached PKCS#7 signature when verifyCert is provided.
 func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*ParsedMDN, error) {
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {

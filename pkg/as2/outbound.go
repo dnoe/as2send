@@ -38,13 +38,18 @@ type OutboundOptions struct {
 }
 
 type OutboundResult struct {
-	MessageID      string     `json:"message_id"`
-	ComputedMIC    string     `json:"computed_mic"`
-	HTTPStatus     int        `json:"http_status"`
-	AsyncMDN       bool       `json:"async_mdn"`
-	MDNContentType string     `json:"-"`
-	MDN            *ParsedMDN `json:"mdn,omitempty"`
-	MICMatched     bool       `json:"mic_matched"`
+	MessageID      string      `json:"message_id"`
+	ComputedMIC    string      `json:"computed_mic"`
+	HTTPStatus     int         `json:"http_status"`
+	AsyncMDN       bool        `json:"async_mdn"`
+	MDN            *ParsedMDN  `json:"mdn,omitempty"`
+	MICMatched     bool        `json:"mic_matched"`
+	Delivered      bool        `json:"delivered"`
+	FailureReason  string      `json:"failure_reason,omitempty"`
+	WireHeaders    http.Header `json:"-"`
+	WireBody       []byte      `json:"-"`
+	MDNContentType string      `json:"-"`
+	RawMDNBody     []byte      `json:"-"`
 }
 
 func NewMessageID(domain string) string {
@@ -62,7 +67,7 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
 	}
 	if opts.MessageID == "" {
-		opts.MessageID = NewMessageID("as2send.local")
+		opts.MessageID = NewMessageID("as2hook.dev")
 	}
 	if opts.PayloadContentType == "" {
 		opts.PayloadContentType = "application/edi-x12"
@@ -77,6 +82,11 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		opts.CipherAlg = CipherAES256CBC
 	}
 
+	normHash, err := NormalizeMICAlg(opts.HashAlg)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
 	// Build inner MIME entity (Content-Type + Content-Disposition + CRLFCRLF + payload).
 	var inner bytes.Buffer
 	inner.WriteString("Content-Type: " + opts.PayloadContentType + "; name=\"" + opts.PayloadFilename + "\"\r\n")
@@ -86,7 +96,6 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 
 	currentCT := ""
 	currentMIME := inner.Bytes()
-	var err error
 
 	// Optional Compress-Before-Sign (standard RFC 4130 / Drummond Group order).
 	if opts.Compress && !opts.CompressAfterSign {
@@ -96,12 +105,19 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		}
 	}
 
-	// Compute MIC over the entity that will be Part 1 of multipart/signed (or raw payload if unsigned).
+	// Per RFC 4130 §7.3.1 / RFC 5402:
+	// - Signed: MIC over Part 1 of multipart/signed (including its MIME headers).
+	// - Encrypted/Compressed unsigned: MIC over decrypted/uncompressed inner MIME entity (headers + body).
+	// - Plain unsigned & unencrypted: MIC over raw HTTP body.
 	micTarget := currentMIME
 	if !opts.Sign {
-		micTarget = opts.Payload
+		if opts.Encrypt || opts.Compress {
+			micTarget = inner.Bytes()
+		} else {
+			micTarget = opts.Payload
+		}
 	}
-	computedMIC, err := ComputeMIC(micTarget, opts.HashAlg)
+	computedMIC, err := ComputeMIC(micTarget, normHash)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -110,19 +126,18 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		if opts.SenderCert == nil || opts.SenderKey == nil {
 			return nil, nil, "", fmt.Errorf("sender cert/key required for signing")
 		}
-		sigDER, err := SignDetachedCMS(currentMIME, opts.SenderCert, opts.SenderKey, opts.HashAlg)
+		sigDER, err := SignDetachedCMS(currentMIME, opts.SenderCert, opts.SenderKey, normHash)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("sign outbound AS2: %w", err)
 		}
 
 		wirePart1 := currentMIME
 		if opts.InjectBareLF {
-			// Replace CRLF with bare LF AFTER signing to simulate broken EDI clients!
+			// Replace CRLF with bare LF AFTER signing to simulate broken EDI clients.
 			wirePart1 = bytes.ReplaceAll(currentMIME, []byte("\r\n"), []byte("\n"))
 		}
 
-		boundary := randomBoundary("as2send_out")
-		micAlg, _ := NormalizeMICAlg(opts.HashAlg)
+		boundary := randomBoundary("as2hook_out")
 		var signed bytes.Buffer
 		signed.WriteString("--" + boundary + "\r\n")
 		signed.Write(wirePart1)
@@ -133,7 +148,7 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		signed.WriteString(wrapBase6476(sigDER))
 		signed.WriteString("--" + boundary + "--\r\n")
 
-		currentCT = fmt.Sprintf(`multipart/signed; protocol="application/pkcs7-signature"; micalg=%s; boundary="%s"`, micAlg, boundary)
+		currentCT = fmt.Sprintf(`multipart/signed; protocol="application/pkcs7-signature"; micalg=%s; boundary="%s"`, normHash, boundary)
 		// Wrap signed entity with its Content-Type header if Encrypt or CompressAfterSign follows.
 		if opts.Encrypt || (opts.Compress && opts.CompressAfterSign) {
 			var wrapped bytes.Buffer
@@ -188,31 +203,43 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		}
 	}
 
+	quotedFrom := QuoteAS2Name(UnquoteAS2Name(opts.AS2From))
+	quotedTo := QuoteAS2Name(UnquoteAS2Name(opts.AS2To))
+
 	hdrs := make(http.Header)
 	hdrs.Set("AS2-Version", "1.2")
-	hdrs.Set("AS2-From", opts.AS2From)
-	hdrs.Set("AS2-To", opts.AS2To)
+	hdrs.Set("AS2-From", quotedFrom)
+	hdrs.Set("AS2-To", quotedTo)
 	hdrs.Set("Message-ID", opts.MessageID)
 	hdrs.Set("MIME-Version", "1.0")
-	hdrs.Set("User-Agent", "as2send")
 	hdrs.Set("Content-Type", outerCT)
 	if outerCTE != "" {
 		hdrs.Set("Content-Transfer-Encoding", outerCTE)
 	}
 	if opts.Subject != "" {
-		hdrs.Set("Subject", opts.Subject)
+		hdrs.Set("Subject", sanitizeAS2HeaderValue(opts.Subject))
 	} else {
 		hdrs.Set("Subject", "AS2 EDI Transmission")
 	}
-	hdrs.Set("Disposition-Notification-To", opts.AS2From)
+	hdrs.Set("Disposition-Notification-To", quotedFrom)
 	if opts.RequestSignedMDN {
-		hdrs.Set("Disposition-Notification-Options", "signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, sha-256, sha-1")
+		hdrs.Set("Disposition-Notification-Options", buildOutboundDNO(normHash))
 	}
 	if opts.AsyncMDNURL != "" {
-		hdrs.Set("Receipt-Delivery-Option", opts.AsyncMDNURL)
+		hdrs.Set("Receipt-Delivery-Option", sanitizeAS2HeaderValue(opts.AsyncMDNURL))
 	}
 
 	return hdrs, body, computedMIC, nil
+}
+
+func buildOutboundDNO(preferredAlg string) string {
+	algs := []string{preferredAlg}
+	for _, fallback := range []string{"sha-256", "sha-384", "sha-512", "sha-1"} {
+		if fallback != preferredAlg {
+			algs = append(algs, fallback)
+		}
+	}
+	return "signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, " + strings.Join(algs, ", ")
 }
 
 func wrapCompressedMIME(innerMIME []byte) ([]byte, string, error) {
@@ -257,20 +284,56 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 	if err != nil {
 		return nil, err
 	}
+	msgID := hdrs.Get("Message-ID")
 	out := &OutboundResult{
-		MessageID:   hdrs.Get("Message-ID"),
-		ComputedMIC: computedMIC,
-		HTTPStatus:  resp.StatusCode,
-		AsyncMDN:    opts.AsyncMDNURL != "" && resp.StatusCode == http.StatusAccepted,
+		MessageID:      msgID,
+		ComputedMIC:    computedMIC,
+		HTTPStatus:     resp.StatusCode,
+		WireHeaders:    hdrs,
+		WireBody:       body,
+		MDNContentType: resp.Header.Get("Content-Type"),
+		RawMDNBody:     respBody,
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && len(respBody) > 0 && !out.AsyncMDN {
-		out.MDNContentType = resp.Header.Get("Content-Type")
-		mdn, err := ParseMDN(out.MDNContentType, respBody, opts.PartnerCert)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		out.FailureReason = fmt.Sprintf("partner returned HTTP %d", resp.StatusCode)
+		return out, nil
+	}
+
+	trimmedResp := bytes.TrimSpace(respBody)
+	if opts.AsyncMDNURL != "" && (resp.StatusCode == http.StatusAccepted || len(trimmedResp) == 0) {
+		out.AsyncMDN = true
+		return out, nil
+	}
+
+	if len(trimmedResp) > 0 {
+		mdn, err := ParseMDN(resp.Header.Get("Content-Type"), respBody, opts.PartnerCert)
 		if err != nil {
+			out.FailureReason = fmt.Sprintf("parse returned MDN (HTTP %d): %v", resp.StatusCode, err)
 			return out, fmt.Errorf("parse returned MDN (HTTP %d): %w", resp.StatusCode, err)
 		}
 		out.MDN = mdn
-		out.MICMatched = strings.EqualFold(strings.TrimSpace(mdn.ReceivedMIC), strings.TrimSpace(computedMIC))
+		out.MICMatched = MICsEqual(mdn.ReceivedMIC, computedMIC)
+
+		switch {
+		case IsErrorDisposition(mdn.Disposition):
+			out.FailureReason = fmt.Sprintf("partner returned negative MDN: %s", mdn.Disposition)
+		case mdn.OriginalMessageID != "" && !strings.EqualFold(strings.TrimSpace(mdn.OriginalMessageID), msgID):
+			out.FailureReason = fmt.Sprintf("MDN Original-Message-ID %q does not match sent %q", mdn.OriginalMessageID, msgID)
+		case opts.RequestSignedMDN && (!mdn.Signed || !mdn.SignatureVerified || (opts.PartnerCert != nil && !mdn.VerifyResult.TrustedByPartner)):
+			out.FailureReason = "partner MDN signature missing or unverified"
+		case !out.MICMatched:
+			out.FailureReason = fmt.Sprintf("MDN Received-Content-MIC %q does not match computed %q", mdn.ReceivedMIC, computedMIC)
+		default:
+			out.Delivered = true
+		}
+		return out, nil
 	}
+
+	if opts.RequestSignedMDN {
+		out.FailureReason = "partner returned empty HTTP body without synchronous MDN"
+		return out, nil
+	}
+	out.Delivered = true
 	return out, nil
 }

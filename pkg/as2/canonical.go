@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"mime/quotedprintable"
 	"strings"
 )
 
@@ -38,13 +42,85 @@ type DualMICResult struct {
 	CRLFViolation bool   `json:"crlf_violation"`
 }
 
-// NormalizeMICAlg maps RFC 4130/5751 micalg aliases to canonical RFC 4130 names ("sha-256" or "sha-1").
+// UnquoteAS2Name unquotes an RFC 4130 §6.2 AS2-From / AS2-To quoted-string if wrapped in quotes.
+func UnquoteAS2Name(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1 : len(s)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				b.WriteByte(inner[i])
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return strings.TrimSpace(b.String())
+	}
+	return s
+}
+
+// QuoteAS2Name formats an AS2-From / AS2-To name per RFC 4130 §6.2, quoting names that
+// contain spaces or RFC 4130 specials and stripping control chars.
+func QuoteAS2Name(s string) string {
+	s = sanitizeAS2HeaderValue(s)
+	if s == "" {
+		return ""
+	}
+	needsQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || strings.ContainsRune(`()<>@,;:\"/[]?=`, rune(c)) {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' || s[i] == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func sanitizeAS2HeaderValue(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.ContainsAny(s, "\r\n\x00") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\r' || s[i] == '\n' || s[i] == '\x00' {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// NormalizeMICAlg maps RFC 4130/5751 micalg aliases to canonical RFC names
+// ("sha-256", "sha-384", "sha-512", or "sha-1").
 func NormalizeMICAlg(alg string) (string, error) {
 	a := strings.ToLower(strings.TrimSpace(alg))
 	a = strings.Trim(a, `"`)
 	switch a {
 	case "", "sha-256", "sha256":
 		return "sha-256", nil
+	case "sha-384", "sha384":
+		return "sha-384", nil
+	case "sha-512", "sha512":
+		return "sha-512", nil
 	case "sha-1", "sha1":
 		return "sha-1", nil
 	default:
@@ -64,11 +140,53 @@ func ComputeMIC(raw []byte, alg string) (string, error) {
 	case "sha-256":
 		d := sha256.Sum256(raw)
 		sum = d[:]
+	case "sha-384":
+		d := sha512.Sum384(raw)
+		sum = d[:]
+	case "sha-512":
+		d := sha512.Sum512(raw)
+		sum = d[:]
 	case "sha-1":
 		d := sha1.Sum(raw)
 		sum = d[:]
 	}
 	return base64.StdEncoding.EncodeToString(sum) + ", " + canonAlg, nil
+}
+
+// ParseMICHeader splits a Received-Content-MIC value into raw decoded digest bytes and canonical alg.
+func ParseMICHeader(mic string) (digest []byte, canonAlg string, ok bool) {
+	mic = strings.TrimSpace(mic)
+	if mic == "" {
+		return nil, "", false
+	}
+	b64Part, algPart, hasComma := strings.Cut(mic, ",")
+	if !hasComma {
+		return nil, "", false
+	}
+	b64Part = strings.TrimSpace(b64Part)
+	alg, err := NormalizeMICAlg(algPart)
+	if err != nil || b64Part == "" {
+		return nil, "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64Part)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(b64Part)
+		if err != nil {
+			return nil, "", false
+		}
+	}
+	return raw, alg, true
+}
+
+// MICsEqual compares two RFC 4130 MIC strings regardless of whitespace after comma or micalg alias
+// (e.g. "sha256" vs "sha-256"), using constant-time digest byte comparison.
+func MICsEqual(a, b string) bool {
+	da, algA, okA := ParseMICHeader(a)
+	db, algB, okB := ParseMICHeader(b)
+	if !okA || !okB || algA != algB || len(da) == 0 || len(da) != len(db) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(da, db) == 1
 }
 
 // CanonicalizeCRLF converts bare '\n' bytes (not preceded by '\r') into '\r\n'
@@ -94,7 +212,7 @@ func CanonicalizeCRLF(raw []byte) ([]byte, int) {
 	return out, bareLFs
 }
 
-// ComputeDualMIC computes both the wire MIC and a CRLF-canonicalized MIC so diagnostics
+// ComputeDualMIC computes both the wire MIC and a CRLF-canonicalized MIC so loopback diagnostics
 // can pinpoint broken senders transmitting bare LF instead of CRLF.
 func ComputeDualMIC(raw []byte, alg string) (DualMICResult, error) {
 	canonAlg, err := NormalizeMICAlg(alg)
@@ -135,27 +253,12 @@ func ExtractMultipartParts(contentType string, rawBody []byte) (boundary string,
 	}
 
 	dashBoundary := []byte("--" + boundary)
-	firstIdx := -1
-	if bytes.HasPrefix(rawBody, dashBoundary) {
-		firstIdx = 0
-	} else if idx := bytes.Index(rawBody, append([]byte("\r\n"), dashBoundary...)); idx >= 0 {
-		firstIdx = idx + 2
-	} else if idx := bytes.Index(rawBody, append([]byte("\n"), dashBoundary...)); idx >= 0 {
-		firstIdx = idx + 1
-		usedBareLF = true
-	}
-	if firstIdx < 0 {
+	pos, bareOpen, ok := findOpeningBoundary(rawBody, dashBoundary)
+	if !ok {
 		return "", nil, nil, false, fmt.Errorf("%w: opening boundary not found", ErrInvalidMultipart)
 	}
-
-	pos := firstIdx + len(dashBoundary)
-	if pos+2 <= len(rawBody) && rawBody[pos] == '\r' && rawBody[pos+1] == '\n' {
-		pos += 2
-	} else if pos < len(rawBody) && rawBody[pos] == '\n' {
-		pos++
+	if bareOpen {
 		usedBareLF = true
-	} else {
-		return "", nil, nil, false, fmt.Errorf("%w: malformed opening boundary terminator", ErrInvalidMultipart)
 	}
 
 	for pos < len(rawBody) {
@@ -178,9 +281,43 @@ func ExtractMultipartParts(contentType string, rawBody []byte) (boundary string,
 	return boundary, params, parts, usedBareLF, nil
 }
 
+func skipTransportPadding(raw []byte, pos int) int {
+	for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+		pos++
+	}
+	return pos
+}
+
+// findOpeningBoundary locates the first opening `--boundary[LWSP]CRLF` (or LF),
+// ignoring prefix collisions in preamble text such as `--boundary_extra`.
+func findOpeningBoundary(raw []byte, dashBoundary []byte) (bodyStart int, bareLF bool, found bool) {
+	searchFrom := 0
+	for searchFrom < len(raw) {
+		rel := bytes.Index(raw[searchFrom:], dashBoundary)
+		if rel < 0 {
+			return 0, false, false
+		}
+		cand := searchFrom + rel
+		lineStartOK := cand == 0 ||
+			(cand >= 2 && raw[cand-2] == '\r' && raw[cand-1] == '\n') ||
+			(cand >= 1 && raw[cand-1] == '\n')
+		if lineStartOK {
+			after := skipTransportPadding(raw, cand+len(dashBoundary))
+			if after+2 <= len(raw) && raw[after] == '\r' && raw[after+1] == '\n' {
+				bare := cand >= 1 && raw[cand-1] == '\n' && !(cand >= 2 && raw[cand-2] == '\r')
+				return after + 2, bare, true
+			}
+			if after < len(raw) && raw[after] == '\n' {
+				return after + 1, true, true
+			}
+		}
+		searchFrom = cand + 1
+	}
+	return 0, false, false
+}
+
 // findNextBoundary searches from `start` for `\r\n--boundary` or `\n--boundary` followed by
-// `\r\n`, `\n`, or `--`. It returns the start index of the preceding line break (so the caller
-// can exclude the boundary-preceding CRLF/LF from Part N per RFC 2046 §5.1.1).
+// optional transport padding `[ \t]*` and `\r\n`, `\n`, or closing `--` (`\r\n`, `\n`, or EOF).
 func findNextBoundary(raw []byte, start int, dashBoundary []byte) (partEnd int, consumeLen int, isClose bool, bareLF bool, found bool) {
 	crlfDelim := make([]byte, 2+len(dashBoundary))
 	crlfDelim[0] = '\r'
@@ -217,13 +354,23 @@ func findNextBoundary(raw []byte, start int, dashBoundary []byte) (partEnd int, 
 
 		after := cand + prefixLen + len(dashBoundary)
 		if after+2 <= len(raw) && raw[after] == '-' && raw[after+1] == '-' {
-			return cand, (after + 2) - cand, true, candBare, true
+			closeEnd := skipTransportPadding(raw, after+2)
+			if closeEnd == len(raw) {
+				return cand, closeEnd - cand, true, candBare, true
+			}
+			if closeEnd+2 <= len(raw) && raw[closeEnd] == '\r' && raw[closeEnd+1] == '\n' {
+				return cand, (closeEnd + 2) - cand, true, candBare, true
+			}
+			if closeEnd < len(raw) && raw[closeEnd] == '\n' {
+				return cand, (closeEnd + 1) - cand, true, candBare, true
+			}
 		}
-		if after+2 <= len(raw) && raw[after] == '\r' && raw[after+1] == '\n' {
-			return cand, (after + 2) - cand, false, candBare, true
+		padEnd := skipTransportPadding(raw, after)
+		if padEnd+2 <= len(raw) && raw[padEnd] == '\r' && raw[padEnd+1] == '\n' {
+			return cand, (padEnd + 2) - cand, false, candBare, true
 		}
-		if after < len(raw) && raw[after] == '\n' {
-			return cand, (after + 1) - cand, false, true, true
+		if padEnd < len(raw) && raw[padEnd] == '\n' {
+			return cand, (padEnd + 1) - cand, false, true, true
 		}
 		idx = cand + 1
 	}
@@ -268,8 +415,15 @@ func ExtractSignedParts(contentType string, rawBody []byte) (SignedParts, error)
 }
 
 // SplitRawMIMEEntity splits a raw MIME entity into header bytes and body bytes at the first
-// `\r\n\r\n` (or `\n\n`) without parsing or reformatting any header lines.
+// `\r\n\r\n` (or `\n\n`), or empty headers when starting directly with `\r\n` or `\n`,
+// without parsing or reformatting any header lines.
 func SplitRawMIMEEntity(raw []byte) (headers []byte, body []byte, usedBareLF bool, err error) {
+	if bytes.HasPrefix(raw, []byte("\r\n")) {
+		return []byte{}, raw[2:], false, nil
+	}
+	if bytes.HasPrefix(raw, []byte("\n")) {
+		return []byte{}, raw[1:], true, nil
+	}
 	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
 		if lfIdx := bytes.Index(raw[:idx], []byte("\n\n")); lfIdx >= 0 {
 			return raw[:lfIdx], raw[lfIdx+2:], true, nil
@@ -319,6 +473,8 @@ func decodeTransferBytes(body []byte, cte string) ([]byte, error) {
 			out, err = base64.RawStdEncoding.DecodeString(string(cleaned))
 		}
 		return out, err
+	case "quoted-printable":
+		return io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
 	case "", "binary", "7bit", "8bit":
 		if len(body) > 0 && body[0] == 0x30 {
 			return body, nil
@@ -330,6 +486,32 @@ func decodeTransferBytes(body []byte, cte string) ([]byte, error) {
 		return body, nil
 	default:
 		return body, nil
+	}
+}
+
+// decodePayloadTransferEncoding decodes inner EDI/XML MIME bodies after MIC computation.
+func decodePayloadTransferEncoding(body []byte, cte string) ([]byte, error) {
+	switch strings.ToLower(strings.TrimSpace(cte)) {
+	case "", "binary", "7bit", "8bit":
+		return body, nil
+	case "base64":
+		cleaned := stripWhitespace(body)
+		out, err := base64.StdEncoding.DecodeString(string(cleaned))
+		if err != nil {
+			out, err = base64.RawStdEncoding.DecodeString(string(cleaned))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode base64 inner payload: %w", err)
+		}
+		return out, nil
+	case "quoted-printable":
+		out, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
+		if err != nil {
+			return nil, fmt.Errorf("decode quoted-printable inner payload: %w", err)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported Content-Transfer-Encoding %q", cte)
 	}
 }
 

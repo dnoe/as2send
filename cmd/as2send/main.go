@@ -149,8 +149,8 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	partnerCertPath := fs.String("partner-cert", "", "Recipient PEM certificate (required when --encrypt)")
 	filePath := fs.String("file", "", "Payload file path or '-' for stdin (sample X12 850 if omitted)")
 	contentType := fs.String("content-type", "application/edi-x12", "Payload Content-Type")
-	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, des-cbc")
-	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256 or sha-1")
+	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc")
+	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	sign := fs.Bool("sign", true, "Sign outbound AS2 message")
 	encrypt := fs.Bool("encrypt", true, "Encrypt outbound AS2 message")
 	compress := fs.Bool("compress", false, "RFC 3274 zlib compress payload")
@@ -281,7 +281,7 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func evaluateOutboundExit(res *as2.OutboundResult) int {
-	if res.AsyncMDN && res.HTTPStatus == http.StatusAccepted {
+	if res.AsyncMDN && res.HTTPStatus >= 200 && res.HTTPStatus < 300 {
 		return 0
 	}
 	if res.HTTPStatus < 200 || res.HTTPStatus >= 300 || res.MDN == nil {
@@ -335,8 +335,8 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	as2From := fs.String("from", "AS2SEND-CLI", "AS2-From identifier")
 	filePath := fs.String("file", "", "Payload file path or '-' for stdin (sample X12 850 if omitted)")
 	contentType := fs.String("content-type", "application/edi-x12", "Payload Content-Type")
-	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, des-cbc")
-	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256 or sha-1")
+	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc")
+	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	sign := fs.Bool("sign", true, "Sign outbound AS2 message")
 	encrypt := fs.Bool("encrypt", true, "Encrypt outbound AS2 message")
 	compress := fs.Bool("compress", false, "RFC 3274 zlib compress payload")

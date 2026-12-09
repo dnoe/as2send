@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -172,14 +173,19 @@ func TestSendAndVerifyMDNAndLoopback(t *testing.T) {
 				StationCertPEM:           string(station.CertPEM),
 				StationFingerprintSHA256: certs.CertFingerprint(station.Cert),
 			})
-		case "/as2", "/loop/LOOP-TEST":
+		case "/as2", "/as2-ephemeral", "/loop/LOOP-TEST":
 			raw, _ := io.ReadAll(r.Body)
+			var prtCert *x509.Certificate
+			if r.URL.Path == "/as2" {
+				prtCert = partner.Cert
+			}
 			res, procErr := as2.ProcessInbound(as2.InboundRequest{
 				Headers:      r.Header,
 				RawBody:      raw,
 				StationCert:  station.Cert,
 				StationKey:   station.Key,
-				LoopbackMode: r.URL.Path == "/loop/LOOP-TEST",
+				PartnerCert:  prtCert,
+				LoopbackMode: r.URL.Path == "/loop/LOOP-TEST" || r.URL.Path == "/as2-ephemeral",
 			})
 			if procErr != nil {
 				http.Error(w, procErr.Error(), http.StatusBadRequest)
@@ -235,7 +241,7 @@ func TestSendAndVerifyMDNAndLoopback(t *testing.T) {
 	// 3. Backward-compatible flag-first invocation (without `send`).
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--url", srv.URL + "/as2", "--to", "STATION", "--partner-cert", stationCertPath}, nil, &out, &errBuf); code != 0 {
+	if code := run([]string{"--url", srv.URL + "/as2-ephemeral", "--to", "STATION", "--partner-cert", stationCertPath}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("flag-first send exit=%d stderr=%s", code, errBuf.String())
 	}
 
@@ -261,7 +267,7 @@ func TestSendAndVerifyMDNAndLoopback(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{
 		"send",
-		"--url", srv.URL + "/as2",
+		"--url", srv.URL + "/as2-ephemeral",
 		"--to", "STATION",
 		"--partner-cert", stationCertPath,
 		"--file", "-",

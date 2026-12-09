@@ -138,7 +138,9 @@ func TestFullAS2RoundtripCiphersAndCompression(t *testing.T) {
 	}{
 		{"aes256_sha256_plain", CipherAES256CBC, "sha-256", true, true, false, false, true},
 		{"aes128_sha1_comp_before_sign", CipherAES128CBC, "sha-1", true, true, true, false, true},
-		{"des_sha256_comp_after_sign", CipherDES, "sha-256", true, true, true, true, true},
+		{"3des_sha256_comp_after_sign", Cipher3DES, "sha-256", true, true, true, true, true},
+		{"aes256_sha384", CipherAES256CBC, "sha-384", true, true, false, false, true},
+		{"aes256_sha512", CipherAES256CBC, "sha-512", true, true, false, false, true},
 		{"signed_only_unsigned_mdn", CipherAES256CBC, "sha-256", true, false, false, false, false},
 		{"plain_unencrypted_unsigned", CipherAES256CBC, "sha-256", false, false, false, false, false},
 		{"compressed_encrypted_unsigned", CipherAES256CBC, "sha-256", false, true, true, false, false},
@@ -478,7 +480,7 @@ func TestAS2DeepEdgeCoverage(t *testing.T) {
 		t.Fatalf("expected missing separator error")
 	}
 
-	if fn := extractFilename([]byte("Content-Type: application/edi-x12; name=\"from_ct.edi\""), "application/edi-x12; name=\"from_ct.edi\""); fn != "from_ct.edi" {
+	if fn := extractFilename([]byte("Content-Type: application/edi-x12; name=\"from_ct.edi\""), "application/edi-x12; name=\"from_ct.edi\"", ""); fn != "from_ct.edi" {
 		t.Fatalf("expected filename fallback from Content-Type, got %q", fn)
 	}
 	if mid := NewMessageID(""); !strings.HasSuffix(mid, "@as2send.local>") {
