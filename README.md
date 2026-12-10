@@ -13,6 +13,8 @@ Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-2
 ## Installation
 
 ```bash
+brew install dnoe/tap/as2send
+# or
 go install github.com/dnoe/as2send/cmd/as2send@latest
 ```
 
@@ -106,6 +108,7 @@ AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/c
 
 ## Protocol Reference & Troubleshooting Guides (`as2hook.dev`)
 
+- [AWS Transfer Family AS2 Alternative ($39/mo vs $216/mo Idle)](https://as2hook.dev/guides/aws-transfer-family-as2-alternative)
 - [Walmart GEM AS2 Setup Guide](https://as2hook.dev/guides/walmart-gem-as2-setup)
 - [Amazon Vendor Central & 3PL AS2 Webhooks](https://as2hook.dev/guides/amazon-vendor-central-3pl-as2-webhooks)
 - [Pharma DSCSA AS2 & EPCIS Transport](https://as2hook.dev/guides/dscsa-pharma-as2-epcis)
@@ -113,6 +116,15 @@ AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/c
 - [MIC Mismatch & Bare-LF CRLF Line-Ending Errors](https://as2hook.dev/errors/mic-mismatch-crlf)
 - [Async MDN Timeout & Firewall Troubleshooting](https://as2hook.dev/errors/async-mdn-timeout-firewall-troubleshooting)
 - [All Guides](https://as2hook.dev/guides) · [All Error Docs](https://as2hook.dev/errors) · [LLMs.txt](https://as2hook.dev/llms.txt)
+
+## Free Local CLI (`as2send`) vs. Hosted AS2 Gateway (`as2hook.dev`)
+
+| Capability | `as2send` (MIT CLI / Library, `$0`) | `as2hook.dev` Hosted Gateway |
+| --- | --- | --- |
+| Best for | Local MIC/CRLF debugging, MDN signature checks, keygen & CI conformance tests | Always-on production AS2 receiving stations, partner routing, WORM archives & outbound AS2 |
+| Inbound HTTPS / Sync & Async MDN | One-shot test runs via `loopback` / `send` | Managed multi-station HTTPS termination, sync & async signed MDNs, WORM `.tar.zst` custody |
+| Outbound Static IP & Cert Rotation | Local `keygen` / `send` | Managed dual-key overlap rotation, expiry webhook alerts & Static IPv4 egress (`Growth` / `Compliance`) |
+| Pricing | `$0` (MIT open source) | Free 2h Loopback Sandbox; `$39/mo` (`$390/yr`) Starter, `$99/mo` Growth (+ Static IPv4), `$249/mo` Compliance, `+$29/mo` Connected EDI Suite (14-day money-back guarantee) |
 
 ## Go Library Usage
 
