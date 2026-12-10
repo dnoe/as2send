@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -66,14 +67,36 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 	if opts.AS2From == "" || opts.AS2To == "" {
 		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
 	}
+	if opts.MessageID != "" && containsControlChars(opts.MessageID) {
+		return nil, nil, "", fmt.Errorf("invalid Message-ID: control characters not allowed")
+	}
 	if opts.MessageID == "" {
 		opts.MessageID = NewMessageID("as2hook.dev")
 	}
 	if opts.PayloadContentType == "" {
 		opts.PayloadContentType = "application/edi-x12"
 	}
+	if containsControlChars(opts.PayloadContentType) {
+		return nil, nil, "", fmt.Errorf("invalid PayloadContentType: control characters not allowed")
+	}
+	mediaType, ctParams, err := mime.ParseMediaType(opts.PayloadContentType)
+	if err != nil || mediaType == "" {
+		return nil, nil, "", fmt.Errorf("invalid PayloadContentType %q", opts.PayloadContentType)
+	}
+	delete(ctParams, "name")
+	cleanBaseCT := mime.FormatMediaType(mediaType, ctParams)
+	if cleanBaseCT == "" {
+		cleanBaseCT = mediaType
+	}
 	if opts.PayloadFilename == "" {
 		opts.PayloadFilename = "payload.edi"
+	}
+	if containsControlChars(opts.PayloadFilename) {
+		return nil, nil, "", fmt.Errorf("invalid PayloadFilename: control characters not allowed")
+	}
+	safeFilename := escapeMIMEQuoted(sanitizeAS2HeaderValue(opts.PayloadFilename))
+	if safeFilename == "" {
+		safeFilename = "payload.edi"
 	}
 	if opts.HashAlg == "" {
 		opts.HashAlg = "sha-256"
@@ -89,9 +112,9 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 
 	// Build inner MIME entity (Content-Type + Content-Disposition + CRLFCRLF + payload).
 	var inner bytes.Buffer
-	inner.WriteString("Content-Type: " + opts.PayloadContentType + "; name=\"" + opts.PayloadFilename + "\"\r\n")
+	inner.WriteString("Content-Type: " + cleanBaseCT + "; name=\"" + safeFilename + "\"\r\n")
 	inner.WriteString("Content-Transfer-Encoding: binary\r\n")
-	inner.WriteString("Content-Disposition: attachment; filename=\"" + opts.PayloadFilename + "\"\r\n\r\n")
+	inner.WriteString("Content-Disposition: attachment; filename=\"" + safeFilename + "\"\r\n\r\n")
 	inner.Write(opts.Payload)
 
 	currentCT := ""
@@ -160,7 +183,7 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		}
 	} else if !opts.Compress || opts.CompressAfterSign {
 		if !opts.Encrypt && !(opts.Compress && opts.CompressAfterSign) {
-			currentCT = opts.PayloadContentType
+			currentCT = cleanBaseCT
 			currentMIME = opts.Payload
 		}
 	}
@@ -205,6 +228,9 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 
 	quotedFrom := QuoteAS2Name(UnquoteAS2Name(opts.AS2From))
 	quotedTo := QuoteAS2Name(UnquoteAS2Name(opts.AS2To))
+	if quotedFrom == "" || quotedTo == "" {
+		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
+	}
 
 	hdrs := make(http.Header)
 	hdrs.Set("AS2-Version", "1.2")
@@ -259,7 +285,18 @@ func wrapCompressedMIME(innerMIME []byte) ([]byte, string, error) {
 // SendOutbound builds and transmits an AS2 message over HTTP(S) and parses/verifies the returned MDN.
 func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions) (*OutboundResult, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &c
 	}
 	hdrs, body, computedMIC, err := BuildOutbound(opts)
 	if err != nil {

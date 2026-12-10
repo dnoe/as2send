@@ -93,18 +93,49 @@ func QuoteAS2Name(s string) string {
 	return b.String()
 }
 
+func containsControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func escapeMIMEQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' || s[i] == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func sanitizeAS2HeaderValue(s string) string {
 	s = strings.TrimSpace(s)
-	if !strings.ContainsAny(s, "\r\n\x00") {
+	needsClean := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\r' || s[i] == '\n' || s[i] == '\x00' {
+		c := s[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
 			continue
 		}
-		b.WriteByte(s[i])
+		b.WriteByte(c)
 	}
 	return strings.TrimSpace(b.String())
 }

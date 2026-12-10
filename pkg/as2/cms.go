@@ -357,40 +357,54 @@ func verifyParsedCMS(p7 *pkcs7.PKCS7, partnerCert *x509.Certificate) VerifyResul
 		p7.Certificates = append(p7.Certificates, partnerCert)
 	}
 
-	if signer := p7.GetOnlySigner(); signer != nil {
+	signer := p7.GetOnlySigner()
+	if signer != nil {
 		res.SignerCN = signer.Subject.CommonName
 		sum := sha256.Sum256(signer.Raw)
 		res.SignerFingerprint = hex.EncodeToString(sum[:])
 	}
 
-	if err := p7.Verify(); err != nil {
+	now := time.Now().UTC()
+	if err := p7.VerifyWithChainAtTime(nil, now); err != nil {
 		res.Error = fmt.Sprintf("detached signature mismatch: %v", err)
+		return res
+	}
+	if signer == nil {
+		res.Error = "missing signer certificate"
+		return res
+	}
+	if now.Before(signer.NotBefore) {
+		res.Error = fmt.Sprintf("signer certificate is not valid until %s", signer.NotBefore.UTC().Format(time.RFC3339))
+		return res
+	}
+	if now.After(signer.NotAfter) {
+		res.Error = fmt.Sprintf("signer certificate expired at %s", signer.NotAfter.UTC().Format(time.RFC3339))
 		return res
 	}
 	res.Verified = true
 
 	if partnerCert != nil {
+		if now.Before(partnerCert.NotBefore) {
+			res.Error = fmt.Sprintf("partner certificate is not valid until %s", partnerCert.NotBefore.UTC().Format(time.RFC3339))
+			res.Verified = false
+			return res
+		}
+		if now.After(partnerCert.NotAfter) {
+			res.Error = fmt.Sprintf("partner certificate expired at %s", partnerCert.NotAfter.UTC().Format(time.RFC3339))
+			res.Verified = false
+			return res
+		}
 		pool := x509.NewCertPool()
 		pool.AddCert(partnerCert)
-		if err := p7.VerifyWithChain(pool); err != nil {
-			signer := p7.GetOnlySigner()
-			if signer == nil || !signer.Equal(partnerCert) {
+		if err := p7.VerifyWithChainAtTime(pool, now); err != nil {
+			if !signer.Equal(partnerCert) {
 				res.Error = fmt.Sprintf("signer certificate does not match configured partner certificate: %v", err)
 				res.Verified = false
 				return res
 			}
 		}
-		if signer := p7.GetOnlySigner(); signer != nil {
-			now := time.Now().UTC()
-			if now.Before(signer.NotBefore) {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("partner certificate is not valid until %s", signer.NotBefore.UTC().Format(time.RFC3339)))
-			}
-			if now.After(signer.NotAfter) {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("partner certificate expired at %s", signer.NotAfter.UTC().Format(time.RFC3339)))
-			}
-			if signer.KeyUsage != 0 && (signer.KeyUsage&x509.KeyUsageDigitalSignature) == 0 {
-				res.Warnings = append(res.Warnings, "partner certificate lacks digitalSignature KeyUsage")
-			}
+		if signer.KeyUsage != 0 && (signer.KeyUsage&x509.KeyUsageDigitalSignature) == 0 {
+			res.Warnings = append(res.Warnings, "partner certificate lacks digitalSignature KeyUsage")
 		}
 		res.TrustedByPartner = true
 	}

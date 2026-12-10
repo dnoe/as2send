@@ -638,3 +638,180 @@ func TestHelpersAndSendOutboundBranches(t *testing.T) {
 		t.Fatal("expected DecompressCMS error on invalid BER")
 	}
 }
+
+func TestExpiredAndNotYetValidPartnerCertsRejectedEvenWithSigningTime(t *testing.T) {
+	now := time.Now().UTC()
+	part1 := []byte("Content-Type: application/edi-x12\r\n\r\nISA*00*~")
+
+	makeSelfSigned := func(cn string, nb, na time.Time) (*x509.Certificate, *rsa.PrivateKey) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(42),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             nb,
+			NotAfter:              na,
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			BasicConstraintsValid: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, priv
+	}
+
+	signWithCustomSigningTime := func(cert *x509.Certificate, priv *rsa.PrivateKey, sigTime time.Time) []byte {
+		sd, err := pkcs7.NewSignedData(part1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
+		// Embed an attacker-chosen SigningTime inside the cert's validity window.
+		cfg := pkcs7.SignerInfoConfig{
+			ExtraSignedAttributes: []pkcs7.Attribute{
+				{
+					Type:  pkcs7.OIDAttributeSigningTime,
+					Value: sigTime.UTC(),
+				},
+			},
+		}
+		if err := sd.AddSigner(cert, priv, cfg); err != nil {
+			t.Fatal(err)
+		}
+		sd.Detach()
+		der, err := sd.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+
+	// Expired cert with backdated SigningTime inside [NotBefore, NotAfter] MUST fail.
+	expCert, expKey := makeSelfSigned("expired.example", now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	expSig := signWithCustomSigningTime(expCert, expKey, now.Add(-36*time.Hour))
+	if vr := VerifyDetachedCMS(expSig, part1, expCert); vr.Verified || vr.TrustedByPartner {
+		t.Fatalf("expected expired partner cert with backdated SigningTime to be rejected, got %+v", vr)
+	}
+	if vr := VerifyDetachedCMS(expSig, part1, nil); vr.Verified {
+		t.Fatalf("expected expired cert in loopback mode to be rejected, got %+v", vr)
+	}
+
+	// Not-yet-valid cert with future SigningTime inside [NotBefore, NotAfter] MUST fail.
+	futCert, futKey := makeSelfSigned("future.example", now.Add(24*time.Hour), now.Add(48*time.Hour))
+	futSig := signWithCustomSigningTime(futCert, futKey, now.Add(36*time.Hour))
+	if vr := VerifyDetachedCMS(futSig, part1, futCert); vr.Verified || vr.TrustedByPartner {
+		t.Fatalf("expected not-yet-valid partner cert to be rejected, got %+v", vr)
+	}
+}
+
+func TestOutboundHeaderAndMIMEInjectionPrevention(t *testing.T) {
+	station, _ := certs.GenerateRSACertPair("st-hdr", 365)
+	partner, _ := certs.GenerateRSACertPair("prt-hdr", 365)
+
+	base := OutboundOptions{
+		AS2From:     "SND",
+		AS2To:       "RCV",
+		Payload:     []byte("ISA*00~"),
+		Sign:        true,
+		Encrypt:     false,
+		SenderCert:  partner.Cert,
+		SenderKey:   partner.Key,
+		PartnerCert: station.Cert,
+	}
+
+	// Control characters / invalid Content-Type / bad Message-ID must be rejected.
+	for _, mut := range []struct {
+		name string
+		fn   func(o *OutboundOptions)
+	}{
+		{"ct_crlf", func(o *OutboundOptions) { o.PayloadContentType = "application/edi-x12\r\nX-Inject: 1" }},
+		{"ct_nul", func(o *OutboundOptions) { o.PayloadContentType = "application/edi-x12\x00" }},
+		{"ct_invalid", func(o *OutboundOptions) { o.PayloadContentType = "not a media type;;;" }},
+		{"fn_crlf", func(o *OutboundOptions) { o.PayloadFilename = "po.edi\r\nX-Inject: 1" }},
+		{"fn_lf", func(o *OutboundOptions) { o.PayloadFilename = "po.edi\nX-Inject: 1" }},
+		{"fn_nul", func(o *OutboundOptions) { o.PayloadFilename = "po.edi\x00.exe" }},
+		{"msgid_crlf", func(o *OutboundOptions) { o.MessageID = "<id@ex>\r\nEvil: 1" }},
+	} {
+		opts := base
+		mut.fn(&opts)
+		if _, _, _, err := BuildOutbound(opts); err == nil {
+			t.Fatalf("%s: expected BuildOutbound error", mut.name)
+		}
+	}
+
+	// Quotes in PayloadFilename are backslash-escaped inside MIME header params.
+	qOpts := base
+	qOpts.Sign = false
+	qOpts.Encrypt = true
+	qOpts.PayloadFilename = `po"850\test.edi`
+	_, body, _, err := BuildOutbound(qOpts)
+	if err != nil {
+		t.Fatalf("BuildOutbound escaped quotes: %v", err)
+	}
+	plain, _, err := DecryptCMS(body, station.Cert, station.Key)
+	if err != nil {
+		t.Fatalf("DecryptCMS: %v", err)
+	}
+	if !bytes.Contains(plain, []byte(`filename="po\"850\\test.edi"`)) {
+		t.Fatalf("expected escaped filename in inner MIME, got:\n%s", string(plain))
+	}
+
+	// BuildMDN sanitizes CRLF/NUL in OriginalMessageID, Disposition, ReportingUA, ReceivedContentMIC.
+	_, mdnBody, err := BuildMDN(MDNOptions{
+		AS2From:            "STN",
+		AS2To:              "SND",
+		OriginalMessageID:  "<id@ex>\r\nX-Smuggled: bad",
+		Disposition:        "processed\r\nX-Evil: 2",
+		ReportingUA:        "ua\nEvil: 3",
+		ReceivedContentMIC: "abc=, sha-256\x00\r\nX-MIC: 4",
+	})
+	if err != nil {
+		t.Fatalf("BuildMDN: %v", err)
+	}
+	if bytes.Contains(mdnBody, []byte("\nX-Smuggled:")) || bytes.Contains(mdnBody, []byte("\nX-Evil:")) || bytes.Contains(mdnBody, []byte("\nEvil:")) || bytes.Contains(mdnBody, []byte("\nX-MIC:")) || bytes.ContainsRune(mdnBody, 0) {
+		t.Fatalf("BuildMDN failed to sanitize header injection:\n%s", string(mdnBody))
+	}
+}
+
+func TestSendOutboundRefusesRedirects(t *testing.T) {
+	station, _ := certs.GenerateRSACertPair("st-redir", 365)
+	partner, _ := certs.GenerateRSACertPair("prt-redir", 365)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/secret" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("TOP_SECRET_INTERNAL_DATA"))
+			return
+		}
+		http.Redirect(w, r, "/secret", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	for _, cli := range []*http.Client{nil, {}} {
+		res, err := SendOutbound(context.Background(), cli, OutboundOptions{
+			TargetURL:        srv.URL + "/as2",
+			AS2From:          "PRT",
+			AS2To:            "STN",
+			Payload:          []byte("ISA*00~"),
+			Sign:             true,
+			Encrypt:          true,
+			RequestSignedMDN: true,
+			SenderCert:       partner.Cert,
+			SenderKey:        partner.Key,
+			PartnerCert:      station.Cert,
+		})
+		if err != nil {
+			t.Fatalf("SendOutbound unexpected error: %v", err)
+		}
+		if res.Delivered || res.HTTPStatus != http.StatusFound || bytes.Contains(res.RawMDNBody, []byte("TOP_SECRET_INTERNAL_DATA")) {
+			t.Fatalf("SendOutbound followed redirect unexpectedly: %+v", res)
+		}
+	}
+}
