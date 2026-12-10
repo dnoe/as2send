@@ -8,7 +8,7 @@ Official open-source (MIT) RFC 4130 AS2 EDI CLI, interop diagnostic harness, and
 
 Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `3DES-CBC`), detached `SignedData` (`SHA-256`, `SHA-384`, `SHA-512`, `SHA-1`), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, X12 `ISA/GS/ST` inspection, and a 20-vector RFC 4130 golden conformance suite.
 
-**[as2hook.dev](https://as2hook.dev)** · **[Live Loopback Sandbox (No Signup)](https://as2hook.dev/#sandbox)** · **[Tenant Portal](https://as2hook.dev/app)**
+**[as2hook.dev](https://as2hook.dev)** · **[Live Loopback Sandbox (No Signup)](https://as2hook.dev/#sandbox)** · **[Setup Guides](https://as2hook.dev/guides)** · **[MDN Errors](https://as2hook.dev/errors)** · **[Tenant Portal](https://as2hook.dev/app)** · **[LLMs.txt](https://as2hook.dev/llms.txt)**
 
 ## Installation
 
@@ -103,6 +103,16 @@ You can also run the conformance suite via `go test`:
 ```bash
 AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/conformance
 ```
+
+## Protocol Reference & Troubleshooting Guides (`as2hook.dev`)
+
+- [Walmart GEM AS2 Setup Guide](https://as2hook.dev/guides/walmart-gem-as2-setup)
+- [Amazon Vendor Central & 3PL AS2 Webhooks](https://as2hook.dev/guides/amazon-vendor-central-3pl-as2-webhooks)
+- [Pharma DSCSA AS2 & EPCIS Transport](https://as2hook.dev/guides/dscsa-pharma-as2-epcis)
+- [Zero-Downtime AS2 Certificate Rotation](https://as2hook.dev/guides/as2-certificate-rotation-zero-downtime)
+- [MIC Mismatch & Bare-LF CRLF Line-Ending Errors](https://as2hook.dev/errors/mic-mismatch-crlf)
+- [Async MDN Timeout & Firewall Troubleshooting](https://as2hook.dev/errors/async-mdn-timeout-firewall-troubleshooting)
+- [All Guides](https://as2hook.dev/guides) · [All Error Docs](https://as2hook.dev/errors) · [LLMs.txt](https://as2hook.dev/llms.txt)
 
 ## Go Library Usage
 
