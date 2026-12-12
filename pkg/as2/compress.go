@@ -54,18 +54,8 @@ type cmsEncapsulatedContentInfo struct {
 // IsCompressedCMS inspects the outer ASN.1 ContentInfo OID without decompressing,
 // accepting both DER and BER indefinite-length inputs.
 func IsCompressedCMS(der []byte) bool {
-	if len(der) < 4 || der[0] != 0x30 {
-		return false
-	}
-	norm, err := berToDER(der)
-	if err != nil {
-		return false
-	}
-	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
-		return false
-	}
-	return ci.ContentType.Equal(OIDCMSCompressedData)
+	oid, ok := PeekCMSContentTypeOID(der)
+	return ok && oid.Equal(OIDCMSCompressedData)
 }
 
 // CompressCMS wraps plaintext inside an RFC 3274 CMS CompressedData ContentInfo using zlib.

@@ -338,7 +338,7 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 	}
 
 	trimmedResp := bytes.TrimSpace(respBody)
-	if opts.AsyncMDNURL != "" && (resp.StatusCode == http.StatusAccepted || len(trimmedResp) == 0) {
+	if opts.AsyncMDNURL != "" && (resp.StatusCode == http.StatusAccepted || len(trimmedResp) == 0 || !isMDNContentType(resp.Header.Get("Content-Type"), respBody)) {
 		out.AsyncMDN = true
 		return out, nil
 	}
@@ -351,6 +351,7 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 		}
 		out.MDN = mdn
 		out.MICMatched = MICsEqual(mdn.ReceivedMIC, computedMIC)
+		micRequired := opts.RequestSignedMDN || strings.TrimSpace(mdn.ReceivedMIC) != ""
 
 		switch {
 		case IsErrorDisposition(mdn.Disposition):
@@ -359,7 +360,7 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 			out.FailureReason = fmt.Sprintf("MDN Original-Message-ID %q does not match sent %q", mdn.OriginalMessageID, msgID)
 		case opts.RequestSignedMDN && (!mdn.Signed || !mdn.SignatureVerified || (opts.PartnerCert != nil && !mdn.VerifyResult.TrustedByPartner)):
 			out.FailureReason = "partner MDN signature missing or unverified"
-		case !out.MICMatched:
+		case micRequired && !out.MICMatched:
 			out.FailureReason = fmt.Sprintf("MDN Received-Content-MIC %q does not match computed %q", mdn.ReceivedMIC, computedMIC)
 		default:
 			out.Delivered = true
@@ -373,4 +374,24 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 	}
 	out.Delivered = true
 	return out, nil
+}
+
+func isMDNContentType(ct string, body []byte) bool {
+	mt, params, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(mt) {
+	case "multipart/report", "multipart/signed":
+		return true
+	case "application/pkcs7-mime", "application/x-pkcs7-mime":
+		st := strings.ToLower(strings.TrimSpace(params["smime-type"]))
+		if st == "signed-data" {
+			return true
+		}
+		if st == "" {
+			return isSignedCMS(unwrapBinaryOrBase64(body, ""))
+		}
+	}
+	return false
 }

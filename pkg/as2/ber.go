@@ -215,3 +215,51 @@ func encodeDERLength(n int) []byte {
 	copy(out[1:], buf[i:])
 	return out
 }
+
+// PeekCMSContentTypeOID reads only the outer CMS ContentInfo SEQUENCE + contentType OID header
+// without decoding or copying the full CMS payload.
+func PeekCMSContentTypeOID(raw []byte) (asn1.ObjectIdentifier, bool) {
+	if len(raw) < 6 || raw[0] != 0x30 {
+		return nil, false
+	}
+	pos := 1
+	l := raw[pos]
+	pos++
+	if l == 0x80 {
+		// Indefinite outer SEQUENCE length: next TLV starts immediately at pos.
+	} else if l < 0x80 {
+		if int(l) > len(raw)-pos {
+			return nil, false
+		}
+	} else {
+		numOctets := int(l & 0x7f)
+		if numOctets == 0 || numOctets > 4 || pos+numOctets > len(raw) {
+			return nil, false
+		}
+		var v uint64
+		for i := 0; i < numOctets; i++ {
+			v = (v << 8) | uint64(raw[pos+i])
+		}
+		pos += numOctets
+		if v > uint64(len(raw)-pos) {
+			return nil, false
+		}
+	}
+	if pos+2 >= len(raw) || raw[pos] != 0x06 {
+		return nil, false
+	}
+	oidLenByte := raw[pos+1]
+	if oidLenByte >= 0x80 {
+		return nil, false
+	}
+	oidTotal := 2 + int(oidLenByte)
+	if pos+oidTotal > len(raw) {
+		return nil, false
+	}
+	var oid asn1.ObjectIdentifier
+	rest, err := asn1.Unmarshal(raw[pos:pos+oidTotal], &oid)
+	if err != nil || len(rest) != 0 {
+		return nil, false
+	}
+	return oid, true
+}

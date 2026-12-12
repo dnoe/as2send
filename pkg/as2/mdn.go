@@ -69,11 +69,19 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	humanText = strings.ReplaceAll(humanText, "\r", "\n")
 	humanText = strings.ReplaceAll(humanText, "\n", "\r\n")
 
+	humanCTE := "7bit"
+	for i := 0; i < len(humanText); i++ {
+		if humanText[i] >= 0x80 {
+			humanCTE = "8bit"
+			break
+		}
+	}
+
 	reportBoundary := randomBoundary("as2hook_mdn")
 	var mdnReport bytes.Buffer
 	mdnReport.WriteString("--" + reportBoundary + "\r\n")
 	mdnReport.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-	mdnReport.WriteString("Content-Transfer-Encoding: 7bit\r\n\r\n")
+	mdnReport.WriteString("Content-Transfer-Encoding: " + humanCTE + "\r\n\r\n")
 	mdnReport.WriteString(humanText)
 	mdnReport.WriteString("\r\n")
 
@@ -126,19 +134,37 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	return signedCT, signed.Bytes(), nil
 }
 
-// IsErrorDisposition reports whether an RFC 4130 disposition string represents an error or failure.
+// IsErrorDisposition reports whether an RFC 4130/3798 disposition string represents an error or failure.
 func IsErrorDisposition(disposition string) bool {
 	d := strings.ToLower(strings.TrimSpace(disposition))
 	if d == "" {
 		return true
 	}
-	return strings.Contains(d, "error:") || strings.Contains(d, "failure:") || strings.Contains(d, "/failed") || strings.Contains(d, "; failed") || strings.HasPrefix(d, "failed")
+	if _, after, ok := strings.Cut(d, ";"); ok {
+		d = strings.TrimSpace(after)
+	}
+	dispType, modPart, hasMod := strings.Cut(d, "/")
+	if strings.TrimSpace(dispType) != "processed" {
+		return true
+	}
+	if !hasMod {
+		return false
+	}
+	for _, mod := range strings.Split(modPart, ",") {
+		kw, _, _ := strings.Cut(strings.TrimSpace(mod), ":")
+		kw = strings.TrimSpace(kw)
+		if kw == "error" || kw == "failure" || kw == "failed" {
+			return true
+		}
+	}
+	return false
 }
 
-// ParseMDN parses a synchronous or asynchronous RFC 4130 MDN (signed or unsigned)
-// and verifies its detached PKCS#7 signature when verifyCert is provided.
+// ParseMDN parses a synchronous or asynchronous RFC 4130 MDN (signed or unsigned, including
+// multipart/signed and opaque application/pkcs7-mime signed-data) and verifies its signature
+// when verifyCert is provided.
 func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*ParsedMDN, error) {
-	mediaType, _, err := mime.ParseMediaType(contentType)
+	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return nil, fmt.Errorf("parse MDN Content-Type: %w", err)
 	}
@@ -147,7 +173,8 @@ func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*P
 	reportCT := contentType
 	reportBody := body
 
-	if strings.EqualFold(mediaType, "multipart/signed") {
+	switch {
+	case strings.EqualFold(mediaType, "multipart/signed"):
 		out.Signed = true
 		sp, err := ExtractSignedParts(contentType, body)
 		if err != nil {
@@ -164,6 +191,28 @@ func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*P
 		}
 		reportCT = ExtractRawHeader(p1Hdr, "Content-Type")
 		reportBody = p1Body
+
+	case isPKCS7MediaType(mediaType) && (strings.EqualFold(params["smime-type"], "signed-data") || (strings.TrimSpace(params["smime-type"]) == "" && isSignedCMS(unwrapBinaryOrBase64(body, "")))):
+		out.Signed = true
+		der := unwrapBinaryOrBase64(body, "")
+		content, vr := VerifyOpaqueCMS(der, verifyCert)
+		out.VerifyResult = vr
+		out.SignatureVerified = vr.Verified
+		out.SignatureError = vr.Error
+		if len(content) == 0 && vr.Error != "" {
+			return nil, fmt.Errorf("verify opaque signed MDN: %s", vr.Error)
+		}
+		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(content)
+		if err != nil {
+			return nil, fmt.Errorf("split opaque signed MDN: %w", err)
+		}
+		reportCT = ExtractRawHeader(p1Hdr, "Content-Type")
+		reportBody = p1Body
+	}
+
+	reportMT, _, err := mime.ParseMediaType(reportCT)
+	if err != nil || !strings.EqualFold(reportMT, "multipart/report") {
+		return nil, fmt.Errorf("extract multipart/report MDN: unexpected Content-Type %q", reportCT)
 	}
 
 	_, _, parts, _, err := ExtractMultipartParts(reportCT, reportBody)
@@ -176,15 +225,20 @@ func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*P
 			continue
 		}
 		pCT := strings.ToLower(ExtractRawHeader(hdr, "Content-Type"))
+		pCTE := ExtractRawHeader(hdr, "Content-Transfer-Encoding")
+		decodedBody, decErr := decodePayloadTransferEncoding(pBody, pCTE)
+		if decErr != nil {
+			return nil, fmt.Errorf("decode MDN part (%s): %w", pCT, decErr)
+		}
 		switch {
 		case strings.HasPrefix(pCT, "text/plain"):
-			out.HumanText = strings.TrimSpace(string(pBody))
+			out.HumanText = strings.TrimSpace(string(decodedBody))
 		case strings.HasPrefix(pCT, "message/disposition-notification"):
-			out.ReportingUA = ExtractRawHeader(pBody, "Reporting-UA")
-			out.FinalRecipient = ExtractRawHeader(pBody, "Final-Recipient")
-			out.OriginalMessageID = ExtractRawHeader(pBody, "Original-Message-ID")
-			out.Disposition = ExtractRawHeader(pBody, "Disposition")
-			out.ReceivedMIC = ExtractRawHeader(pBody, "Received-Content-MIC")
+			out.ReportingUA = ExtractRawHeader(decodedBody, "Reporting-UA")
+			out.FinalRecipient = ExtractRawHeader(decodedBody, "Final-Recipient")
+			out.OriginalMessageID = ExtractRawHeader(decodedBody, "Original-Message-ID")
+			out.Disposition = ExtractRawHeader(decodedBody, "Disposition")
+			out.ReceivedMIC = ExtractRawHeader(decodedBody, "Received-Content-MIC")
 		}
 	}
 	return out, nil

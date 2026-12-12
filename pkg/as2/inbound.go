@@ -98,8 +98,8 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	var lastHeaders []byte
 	var lastUnwrappedMIME []byte
 
-	// Step 1: Decrypt EnvelopedData if present.
-	if isPKCS7EnvelopedHeader(currentCT) || (currentCT == "" && IsEnvelopedCMS(currentBytes)) {
+	// Step 1: Decrypt EnvelopedData if present (dispatch on smime-type or outer CMS ContentInfo OID).
+	if shouldAttemptDecrypt(currentCT, currentBytes, currentCTE) {
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		plain, cipherName, err := DecryptCMS(der, req.StationCert, req.StationKey)
 		if err != nil {
@@ -134,7 +134,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	}
 
 	// Step 2: Decompress RFC 3274 CompressedData if outer compressed-then-signed or compressed-only.
-	if isPKCS7CompressedHeader(currentCT) || IsCompressedCMS(currentBytes) {
+	if shouldAttemptDecompress(currentCT, currentBytes, currentCTE) {
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		decomp, stats, err := DecompressCMS(der, 0, req.MaxDecompSize)
 		if err != nil {
@@ -166,9 +166,17 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	}
 
 	// Step 3: Verify multipart/signed (or opaque pkcs7-mime signed-data) without re-serializing Part 1 bytes.
-	mediaType, _, _ := mime.ParseMediaType(currentCT)
+	mediaType, ctParams, _ := mime.ParseMediaType(currentCT)
 	switch {
 	case strings.EqualFold(mediaType, "multipart/signed"):
+		if proto := strings.ToLower(strings.TrimSpace(ctParams["protocol"])); proto != "" && !strings.Contains(proto, "pkcs7-signature") {
+			return finishInboundFailure(res, req,
+				"failed/Failure: unsupported-format",
+				"Unsupported multipart/signed protocol.",
+				fmt.Sprintf("unsupported multipart/signed protocol %q", proto),
+				requestedMicAlg,
+			)
+		}
 		res.Signed = true
 		sp, err := ExtractSignedParts(currentCT, currentBytes)
 		if err != nil {
@@ -231,7 +239,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 		p1CT := ExtractRawHeader(p1Hdr, "Content-Type")
 		p1CTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(p1Hdr, "Content-Transfer-Encoding")))
-		isBinaryPart1 := p1CTE == "binary" || isPKCS7CompressedHeader(p1CT) || IsCompressedCMS(p1Body)
+		isBinaryPart1 := isBinaryPayload(p1CT, p1Body)
 		if vr.Verified && isBinaryPart1 {
 			_, hdrBareLFs := CanonicalizeCRLF(p1Hdr)
 			if hdrBareLFs == 0 {
@@ -284,7 +292,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		res.PayloadFilename = extractFilename(p1Hdr, p1CT, "")
 		res.DecryptedPayload = decodedBody
 
-	case isPKCS7OpaqueSignedHeader(currentCT):
+	case shouldTreatAsOpaqueSigned(currentCT, currentBytes, currentCTE):
 		res.Signed = true
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		content, vr := VerifyOpaqueCMS(der, req.PartnerCert)
@@ -299,10 +307,66 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		dual, _ := ComputeDualMIC(content, micAlg)
 		res.DualMIC = dual
 
+		// Unwrap RFC 3274 CompressedData inside opaque SignedData (headerless or MIME-wrapped).
+		if IsCompressedCMS(content) {
+			decomp, stats, dErr := DecompressCMS(content, 0, req.MaxDecompSize)
+			if dErr != nil {
+				return finishInboundFailure(res, req,
+					"processed/Error: decompression-failed",
+					"Decompression of opaque signed AS2 payload failed.",
+					fmt.Sprintf("decompress opaque signed payload: %v", dErr),
+					dual.Algorithm,
+				)
+			}
+			res.Compressed = true
+			res.CompressionStats = stats
+			content = decomp
+			if vr.Verified {
+				res.DualMIC.BareLFCount = 0
+				res.DualMIC.CRLFViolation = false
+				res.DualMIC.CanonicalMIC = res.DualMIC.RawMIC
+			}
+		}
+
 		innerHdr, innerBody, _, splitErr := SplitRawMIMEEntity(content)
 		if splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "") {
 			innerCT := ExtractRawHeader(innerHdr, "Content-Type")
-			innerCTE := ExtractRawHeader(innerHdr, "Content-Transfer-Encoding")
+			innerCTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(innerHdr, "Content-Transfer-Encoding")))
+			if isPKCS7CompressedHeader(innerCT) || IsCompressedCMS(innerBody) {
+				cDER := unwrapBinaryOrBase64(innerBody, innerCTE)
+				decomp, stats, dErr := DecompressCMS(cDER, 0, req.MaxDecompSize)
+				if dErr != nil {
+					return finishInboundFailure(res, req,
+						"processed/Error: decompression-failed",
+						"Decompression of opaque signed AS2 payload failed.",
+						fmt.Sprintf("decompress opaque signed inner MIME: %v", dErr),
+						dual.Algorithm,
+					)
+				}
+				res.Compressed = true
+				res.CompressionStats = stats
+				dHdr, dBody, _, sErr := SplitRawMIMEEntity(decomp)
+				if sErr != nil {
+					return finishInboundFailure(res, req,
+						"processed/Error: unexpected-processing-error",
+						"Malformed MIME entity inside compressed opaque signed payload.",
+						fmt.Sprintf("split decompressed opaque signed MIME entity: %v", sErr),
+						dual.Algorithm,
+					)
+				}
+				innerHdr = dHdr
+				innerCT = ExtractRawHeader(dHdr, "Content-Type")
+				innerCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
+				innerBody = dBody
+				if vr.Verified {
+					_, hdrBareLFs := CanonicalizeCRLF(innerHdr)
+					if hdrBareLFs == 0 {
+						res.DualMIC.BareLFCount = 0
+						res.DualMIC.CRLFViolation = false
+						res.DualMIC.CanonicalMIC = res.DualMIC.RawMIC
+					}
+				}
+			}
 			decodedBody, cteErr := decodePayloadTransferEncoding(innerBody, innerCTE)
 			if cteErr != nil {
 				return finishInboundFailure(res, req,
@@ -441,25 +505,116 @@ func finishInboundFailure(res *InboundResult, req InboundRequest, disposition, w
 	return res, nil
 }
 
-func isPKCS7EnvelopedHeader(ct string) bool {
+func isPKCS7MediaType(mediaType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	return mt == "application/pkcs7-mime" || mt == "application/x-pkcs7-mime"
+}
+
+func pkcs7HeaderSMIMEType(ct string) (isPKCS7 bool, smimeType string) {
+	mt, params, err := mime.ParseMediaType(ct)
+	if err == nil && isPKCS7MediaType(mt) {
+		return true, strings.ToLower(strings.TrimSpace(params["smime-type"]))
+	}
 	l := strings.ToLower(ct)
 	if !strings.Contains(l, "pkcs7-mime") && !strings.Contains(l, "x-pkcs7-mime") {
+		return false, ""
+	}
+	switch {
+	case strings.Contains(l, "enveloped-data"):
+		return true, "enveloped-data"
+	case strings.Contains(l, "compressed-data"):
+		return true, "compressed-data"
+	case strings.Contains(l, "signed-data"):
+		return true, "signed-data"
+	default:
+		return true, ""
+	}
+}
+
+func shouldAttemptDecrypt(ct string, raw []byte, cte string) bool {
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	if ok {
+		switch st {
+		case "enveloped-data":
+			return true
+		case "compressed-data", "signed-data":
+			return false
+		default:
+			// RFC 5751 §3.2.1: smime-type is optional; sniff outer CMS ContentInfo OID.
+			der := unwrapBinaryOrBase64(raw, cte)
+			if oid, hasOID := PeekCMSContentTypeOID(der); hasOID {
+				return oid.Equal(oidCMSEnvelopedData)
+			}
+			return true
+		}
+	}
+	return ct == "" && IsEnvelopedCMS(unwrapBinaryOrBase64(raw, cte))
+}
+
+func shouldAttemptDecompress(ct string, raw []byte, cte string) bool {
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	if ok {
+		switch st {
+		case "compressed-data":
+			return true
+		case "enveloped-data", "signed-data":
+			return false
+		default:
+			return IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
+		}
+	}
+	return isPKCS7CompressedHeader(ct) || IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
+}
+
+func shouldTreatAsOpaqueSigned(ct string, raw []byte, cte string) bool {
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	if ok {
+		switch st {
+		case "signed-data":
+			return true
+		case "enveloped-data", "compressed-data":
+			return false
+		default:
+			return isSignedCMS(unwrapBinaryOrBase64(raw, cte))
+		}
+	}
+	return ct == "" && isSignedCMS(unwrapBinaryOrBase64(raw, cte))
+}
+
+func isBinaryPayload(ct string, body []byte) bool {
+	if isPKCS7CompressedHeader(ct) || IsCompressedCMS(body) {
+		return true
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil || mt == "" {
 		return false
 	}
-	if strings.Contains(l, "compressed-data") || strings.Contains(l, "signed-data") {
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if strings.HasPrefix(mt, "text/") {
 		return false
 	}
-	return true
+	switch mt {
+	case "application/edi-x12", "application/edifact", "application/edi-consent",
+		"application/xml", "application/json", "application/xhtml+xml":
+		return false
+	default:
+		return true
+	}
+}
+
+func isPKCS7EnvelopedHeader(ct string) bool {
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	return ok && st != "compressed-data" && st != "signed-data"
 }
 
 func isPKCS7OpaqueSignedHeader(ct string) bool {
-	l := strings.ToLower(ct)
-	return (strings.Contains(l, "pkcs7-mime") || strings.Contains(l, "x-pkcs7-mime")) && strings.Contains(l, "signed-data")
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	return ok && st == "signed-data"
 }
 
 func isPKCS7CompressedHeader(ct string) bool {
-	l := strings.ToLower(ct)
-	return (strings.Contains(l, "pkcs7-mime") || strings.Contains(l, "x-pkcs7-mime")) && strings.Contains(l, "compressed-data")
+	ok, st := pkcs7HeaderSMIMEType(ct)
+	return ok && st == "compressed-data"
 }
 
 func unwrapBinaryOrBase64(raw []byte, cte string) []byte {
@@ -478,26 +633,38 @@ func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg str
 	if strings.TrimSpace(dno) == "" {
 		return false, micAlg, "", ""
 	}
-	signedReq = strings.Contains(dno, "pkcs7-signature")
 	for _, seg := range strings.Split(dno, ";") {
 		seg = strings.TrimSpace(seg)
-		if strings.HasPrefix(seg, "signed-receipt-protocol=") {
-			rhs := strings.TrimPrefix(seg, "signed-receipt-protocol=")
-			crit, vals := parseDNOCriticalityAndValues(rhs)
+		if seg == "" {
+			continue
+		}
+		attr, rhs, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		attr = strings.TrimSpace(strings.ToLower(attr))
+		crit, vals := parseDNOCriticalityAndValues(rhs)
+
+		switch attr {
+		case "signed-receipt-protocol":
 			hasPKCS7 := false
 			for _, v := range vals {
-				if v == "pkcs7-signature" {
+				switch v {
+				case "pkcs7-signature", "x-pkcs7-signature",
+					"application/pkcs7-signature", "application/x-pkcs7-signature":
 					hasPKCS7 = true
+				}
+				if hasPKCS7 {
 					break
 				}
+			}
+			if hasPKCS7 {
+				signedReq = true
 			}
 			if crit == "required" && !hasPKCS7 {
 				return signedReq, micAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required signed-receipt-protocol unsupported: %q", rhs)
 			}
-		}
-		if strings.HasPrefix(seg, "signed-receipt-micalg=") {
-			rhs := strings.TrimPrefix(seg, "signed-receipt-micalg=")
-			crit, vals := parseDNOCriticalityAndValues(rhs)
+		case "signed-receipt-micalg":
 			found := ""
 			for _, tok := range vals {
 				if alg, err := NormalizeMICAlg(tok); err == nil {
@@ -509,6 +676,10 @@ func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg str
 				micAlg = found
 			} else if crit == "required" && len(vals) > 0 {
 				return signedReq, micAlg, "failed/Failure: unsupported-MIC-algorithms", fmt.Sprintf("required signed-receipt-micalg unsupported: %q", rhs)
+			}
+		default:
+			if crit == "required" {
+				return signedReq, micAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required DNO parameter %q unsupported", attr)
 			}
 		}
 	}

@@ -42,31 +42,41 @@ type DualMICResult struct {
 	CRLFViolation bool   `json:"crlf_violation"`
 }
 
-// UnquoteAS2Name unquotes an RFC 4130 §6.2 AS2-From / AS2-To quoted-string if wrapped in quotes.
+// UnquoteAS2Name unquotes an RFC 4130 §6.2 AS2-From / AS2-To quoted-string if wrapped in quotes,
+// preserving significant leading/trailing spaces inside quotes or unquoted padded identifiers.
 func UnquoteAS2Name(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		inner := s[1 : len(s)-1]
-		var b strings.Builder
-		b.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\\' && i+1 < len(inner) {
-				i++
-				b.WriteByte(inner[i])
-				continue
-			}
-			b.WriteByte(inner[i])
-		}
-		return strings.TrimSpace(b.String())
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
 	}
-	return s
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		bs := 0
+		for j := len(trimmed) - 2; j > 0 && trimmed[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			inner := trimmed[1 : len(trimmed)-1]
+			var b strings.Builder
+			b.Grow(len(inner))
+			for i := 0; i < len(inner); i++ {
+				if inner[i] == '\\' && i+1 < len(inner) {
+					i++
+					b.WriteByte(inner[i])
+					continue
+				}
+				b.WriteByte(inner[i])
+			}
+			return b.String()
+		}
+	}
+	return strings.Trim(s, "\r\n\t")
 }
 
 // QuoteAS2Name formats an AS2-From / AS2-To name per RFC 4130 §6.2, quoting names that
-// contain spaces or RFC 4130 specials and stripping control chars.
+// contain spaces or RFC 4130 specials and stripping control/non-ASCII chars.
 func QuoteAS2Name(s string) string {
-	s = sanitizeAS2HeaderValue(s)
-	if s == "" {
+	s = sanitizeAS2Name(s)
+	if strings.TrimSpace(s) == "" {
 		return ""
 	}
 	needsQuote := false
@@ -90,6 +100,19 @@ func QuoteAS2Name(s string) string {
 		b.WriteByte(s[i])
 	}
 	b.WriteByte('"')
+	return b.String()
+}
+
+func sanitizeAS2Name(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
 	return b.String()
 }
 
@@ -194,7 +217,7 @@ func ParseMICHeader(mic string) (digest []byte, canonAlg string, ok bool) {
 	if !hasComma {
 		return nil, "", false
 	}
-	b64Part = strings.TrimSpace(b64Part)
+	b64Part = string(stripWhitespace([]byte(b64Part)))
 	alg, err := NormalizeMICAlg(algPart)
 	if err != nil || b64Part == "" {
 		return nil, "", false
@@ -446,23 +469,31 @@ func ExtractSignedParts(contentType string, rawBody []byte) (SignedParts, error)
 }
 
 // SplitRawMIMEEntity splits a raw MIME entity into header bytes and body bytes at the first
-// `\r\n\r\n` (or `\n\n`), or empty headers when starting directly with `\r\n` or `\n`,
+// empty line (`\r\n`, `\n`, including mixed `\r\n\n` or `\n\r\n` transitions),
 // without parsing or reformatting any header lines.
 func SplitRawMIMEEntity(raw []byte) (headers []byte, body []byte, usedBareLF bool, err error) {
-	if bytes.HasPrefix(raw, []byte("\r\n")) {
-		return []byte{}, raw[2:], false, nil
-	}
-	if bytes.HasPrefix(raw, []byte("\n")) {
-		return []byte{}, raw[1:], true, nil
-	}
-	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
-		if lfIdx := bytes.Index(raw[:idx], []byte("\n\n")); lfIdx >= 0 {
-			return raw[:lfIdx], raw[lfIdx+2:], true, nil
+	pos := 0
+	prevLineEnd := 0
+	for pos < len(raw) {
+		if pos+1 < len(raw) && raw[pos] == '\r' && raw[pos+1] == '\n' {
+			return raw[:prevLineEnd], raw[pos+2:], usedBareLF, nil
 		}
-		return raw[:idx], raw[idx+4:], false, nil
-	}
-	if idx := bytes.Index(raw, []byte("\n\n")); idx >= 0 {
-		return raw[:idx], raw[idx+2:], true, nil
+		if raw[pos] == '\n' {
+			usedBareLF = true
+			return raw[:prevLineEnd], raw[pos+1:], true, nil
+		}
+		nlRel := bytes.IndexByte(raw[pos:], '\n')
+		if nlRel < 0 {
+			break
+		}
+		nlIdx := pos + nlRel
+		if nlIdx > pos && raw[nlIdx-1] == '\r' {
+			prevLineEnd = nlIdx - 1
+		} else {
+			prevLineEnd = nlIdx
+			usedBareLF = true
+		}
+		pos = nlIdx + 1
 	}
 	return nil, nil, false, fmt.Errorf("%w: missing MIME header/body separator", ErrInvalidMultipart)
 }

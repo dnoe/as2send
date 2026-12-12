@@ -410,13 +410,13 @@ func TestAdditionalCLIBranches(t *testing.T) {
 
 	// 4. verify-mdn with explicit --content-type on unsigned MDN + error paths.
 	mdnCT, mdnBody, err := as2.BuildMDN(as2.MDNOptions{
-		AS2From: "P", AS2To: "S", OriginalMessageID: "<1@test>", ReceivedContentMIC: "abc, sha-256", Disposition: "processed",
+		AS2From: "P", AS2To: "S", OriginalMessageID: "<1@test>", ReceivedContentMIC: "YWJj, sha-256", Disposition: "processed",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if code := run([]string{"verify-mdn", "-", "--content-type", mdnCT, "--expected-mic", "abc, sha-256"}, bytes.NewReader(mdnBody), &out, &errBuf); code != 0 {
+	if code := run([]string{"verify-mdn", "-", "--content-type", mdnCT, "--expected-mic", "YWJj, sha-256"}, bytes.NewReader(mdnBody), &out, &errBuf); code != 0 {
 		t.Fatalf("verify-mdn unsigned explicit CT exit=%d stderr=%s", code, errBuf.String())
 	}
 	if code := run([]string{"verify-mdn", "-", "--content-type", mdnCT, "--partner-cert", filepath.Join(dir, "missing.pem")}, bytes.NewReader(mdnBody), &out, &errBuf); code != 1 {
@@ -530,14 +530,101 @@ func TestConformanceCLI(t *testing.T) {
 	corrupt = true
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{
+	if code := run([]string{
 		"conformance",
 		"--url", srv.URL,
 		"--to", "ST-CONF",
 		"--partner-cert", partnerCertPath,
 		"--filter", "^aes256_sha256_x12_850$",
-	}, nil, &out, &errBuf)
-	if code != 1 || !strings.Contains(out.String(), "FAIL") {
+	}, nil, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "FAIL") {
 		t.Fatalf("expected failure exit=1 and FAIL table, got exit=%d out=%s", code, out.String())
+	}
+}
+
+func TestNIT626VerifyMDNAndOutboundExitCodes(t *testing.T) {
+	station, _ := certs.GenerateRSACertPair("cli-st", 365)
+	dir := t.TempDir()
+	prtPath := filepath.Join(dir, "prt.pem")
+	_ = os.WriteFile(prtPath, station.CertPEM, 0644)
+
+	// 1. verify-mdn rejects case-flipped Base64 MIC, accepts sha256 vs sha-256,
+	//    and rejects unsigned MDN when --partner-cert or --require-signed is given.
+	sigCT, sigBody, err := as2.BuildMDN(as2.MDNOptions{
+		AS2From: "ST", AS2To: "SND", OriginalMessageID: "<m1@test>",
+		Disposition: "processed", ReceivedContentMIC: "AAAA, sha-256",
+		Sign: true, MicAlg: "sha-256", Cert: station.Cert, PrivateKey: station.Key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"verify-mdn", "-", "--content-type", sigCT, "--partner-cert", prtPath, "--expected-mic", "aaaa, sha-256"}, bytes.NewReader(sigBody), &out, &errBuf); code == 0 {
+		t.Fatalf("expected verify-mdn to reject case-flipped Base64 MIC")
+	}
+	if code := run([]string{"verify-mdn", "-", "--content-type", sigCT, "--partner-cert", prtPath, "--expected-mic", "AAAA,sha256"}, bytes.NewReader(sigBody), &out, &errBuf); code != 0 {
+		t.Fatalf("expected verify-mdn to accept valid signed MDN with sha256 alias, got code=%d err=%s", code, errBuf.String())
+	}
+
+	unsCT, unsBody, _ := as2.BuildMDN(as2.MDNOptions{
+		AS2From: "ST", AS2To: "SND", OriginalMessageID: "<m2@test>",
+		Disposition: "processed", ReceivedContentMIC: "AAAA, sha-256", Sign: false,
+	})
+	if code := run([]string{"verify-mdn", "-", "--content-type", unsCT, "--partner-cert", prtPath, "--expected-mic", "AAAA, sha-256"}, bytes.NewReader(unsBody), &out, &errBuf); code == 0 {
+		t.Fatalf("expected verify-mdn to exit non-zero on unsigned MDN with --partner-cert")
+	}
+	if code := run([]string{"verify-mdn", "-", "--content-type", unsCT, "--require-signed", "--expected-mic", "AAAA, sha-256"}, bytes.NewReader(unsBody), &out, &errBuf); code == 0 {
+		t.Fatalf("expected verify-mdn to exit non-zero on unsigned MDN with --require-signed")
+	}
+
+	// 2. send exit codes: unsigned downgrade -> exit 1, wrong Original-Message-ID -> exit 1,
+	//    200 OK async ack -> exit 0, --unsigned-mdn without MIC -> exit 0.
+	mode := "unsigned_downgrade"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		msgID := r.Header.Get("Message-ID")
+		switch mode {
+		case "unsigned_downgrade":
+			ct, b, _ := as2.BuildMDN(as2.MDNOptions{
+				AS2From: "ST", AS2To: "SND", OriginalMessageID: msgID,
+				Disposition: "processed", ReceivedContentMIC: "AAAA, sha-256", Sign: false,
+			})
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write(b)
+		case "wrong_msgid":
+			ct, b, _ := as2.BuildMDN(as2.MDNOptions{
+				AS2From: "ST", AS2To: "SND", OriginalMessageID: "<wrong@id>",
+				Disposition: "processed", ReceivedContentMIC: "AAAA, sha-256",
+				Sign: true, Cert: station.Cert, PrivateKey: station.Key,
+			})
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write(b)
+		case "async_200_ok":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("OK"))
+		case "unsigned_no_mic":
+			ct, b, _ := as2.BuildMDN(as2.MDNOptions{
+				AS2From: "ST", AS2To: "SND", OriginalMessageID: msgID,
+				Disposition: "processed", Sign: false,
+			})
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write(b)
+		}
+	}))
+	defer srv.Close()
+
+	if code := run([]string{"send", "--url", srv.URL, "--to", "ST", "--partner-cert", prtPath}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit on unsigned MDN downgrade")
+	}
+	mode = "wrong_msgid"
+	if code := run([]string{"send", "--url", srv.URL, "--to", "ST", "--partner-cert", prtPath}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected non-zero exit on wrong Original-Message-ID")
+	}
+	mode = "async_200_ok"
+	out.Reset()
+	if code := run([]string{"send", "--url", srv.URL, "--to", "ST", "--partner-cert", prtPath, "--async-mdn-url", "https://cb.example/mdn"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("expected exit 0 on 200 OK async ack, got %d stderr=%s", code, errBuf.String())
+	}
+	mode = "unsigned_no_mic"
+	if code := run([]string{"send", "--url", srv.URL, "--to", "ST", "--encrypt=false", "--unsigned-mdn"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("expected exit 0 on --unsigned-mdn without MIC, got %d stderr=%s", code, errBuf.String())
 	}
 }

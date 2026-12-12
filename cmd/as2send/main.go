@@ -138,8 +138,7 @@ func writeJSON(w io.Writer, v any) {
 }
 
 func dispositionIsProcessed(disp string) bool {
-	l := strings.ToLower(strings.TrimSpace(disp))
-	return strings.Contains(l, "processed") && !strings.Contains(l, "error")
+	return !as2.IsErrorDisposition(disp)
 }
 
 func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -285,19 +284,10 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func evaluateOutboundExit(res *as2.OutboundResult) int {
-	if res.AsyncMDN && res.HTTPStatus >= 200 && res.HTTPStatus < 300 {
+	if res != nil && (res.Delivered || res.AsyncMDN) && res.HTTPStatus >= 200 && res.HTTPStatus < 300 {
 		return 0
 	}
-	if res.HTTPStatus < 200 || res.HTTPStatus >= 300 || res.MDN == nil {
-		return 1
-	}
-	if !res.MICMatched || !dispositionIsProcessed(res.MDN.Disposition) {
-		return 1
-	}
-	if res.MDN.Signed && !res.MDN.SignatureVerified {
-		return 1
-	}
-	return 0
+	return 1
 }
 
 func printSendSummary(w io.Writer, res *as2.OutboundResult, savedPath string) {
@@ -305,7 +295,7 @@ func printSendSummary(w io.Writer, res *as2.OutboundResult, savedPath string) {
 	fmt.Fprintf(w, "HTTP Status:  %d\n", res.HTTPStatus)
 	fmt.Fprintf(w, "Computed MIC: %s\n", res.ComputedMIC)
 	if res.AsyncMDN {
-		fmt.Fprintln(w, "MDN Mode:     async (202 Accepted)")
+		fmt.Fprintf(w, "MDN Mode:     async (%d %s)\n", res.HTTPStatus, http.StatusText(res.HTTPStatus))
 		return
 	}
 	if res.MDN != nil {
@@ -591,6 +581,7 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	contentType := fs.String("content-type", "", "MDN Content-Type header (auto-detected if input contains MIME headers)")
 	partnerCertPath := fs.String("partner-cert", "", "Optional partner PEM certificate to pin MDN signer against")
 	expectedMIC := fs.String("expected-mic", "", "Optional expected Received-Content-MIC string")
+	requireSigned := fs.Bool("require-signed", false, "Require MDN to be cryptographically signed")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
 	reordered := reorderFlags(args, map[string]bool{
@@ -614,12 +605,14 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 
 	ct := strings.TrimSpace(*contentType)
 	body := raw
-	if hdr, parsedBody, _, splitErr := as2.SplitRawMIMEEntity(raw); splitErr == nil {
-		if hdrCT := as2.ExtractRawHeader(hdr, "Content-Type"); hdrCT != "" {
-			if ct == "" {
-				ct = hdrCT
+	if !bytes.HasPrefix(bytes.TrimLeft(raw, " \t\r\n"), []byte("--")) {
+		if hdr, parsedBody, _, splitErr := as2.SplitRawMIMEEntity(raw); splitErr == nil {
+			if hdrCT := as2.ExtractRawHeader(hdr, "Content-Type"); hdrCT != "" {
+				if ct == "" {
+					ct = hdrCT
+				}
+				body = parsedBody
 			}
-			body = parsedBody
 		}
 	}
 	if ct == "" {
@@ -645,9 +638,17 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 
 	micMatch := true
 	if strings.TrimSpace(*expectedMIC) != "" {
-		micMatch = strings.EqualFold(strings.TrimSpace(mdn.ReceivedMIC), strings.TrimSpace(*expectedMIC))
+		micMatch = as2.MICsEqual(mdn.ReceivedMIC, *expectedMIC)
 	}
-	valid := dispositionIsProcessed(mdn.Disposition) && micMatch && (!mdn.Signed || mdn.SignatureVerified)
+	sigOK := true
+	if partnerCert != nil {
+		sigOK = mdn.Signed && mdn.SignatureVerified && mdn.VerifyResult.TrustedByPartner
+	} else if *requireSigned {
+		sigOK = mdn.Signed && mdn.SignatureVerified
+	} else if mdn.Signed {
+		sigOK = mdn.SignatureVerified
+	}
+	valid := !as2.IsErrorDisposition(mdn.Disposition) && micMatch && sigOK
 
 	if *jsonOut {
 		writeJSON(stdout, map[string]any{
