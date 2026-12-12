@@ -157,6 +157,10 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 		if len(segBytes) == 0 {
 			continue
 		}
+		if len(sum.Segments) >= maxTokenizedSegments {
+			sum.SegmentsTruncated = true
+			break
+		}
 
 		sum.TotalSegments++
 		parts := splitByte(segBytes, elemSep)

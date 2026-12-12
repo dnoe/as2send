@@ -54,8 +54,8 @@ type cmsEncapsulatedContentInfo struct {
 // IsCompressedCMS inspects the outer ASN.1 ContentInfo OID without decompressing,
 // accepting both DER and BER indefinite-length inputs.
 func IsCompressedCMS(der []byte) bool {
-	oid, ok := PeekCMSContentTypeOID(der)
-	return ok && oid.Equal(OIDCMSCompressedData)
+	rawOID, ok := peekCMSContentTypeRawOID(der)
+	return ok && bytes.Equal(rawOID, rawOIDCMSCompressedData)
 }
 
 // CompressCMS wraps plaintext inside an RFC 3274 CMS CompressedData ContentInfo using zlib.
@@ -163,11 +163,21 @@ func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, Compressio
 		effectiveLimit = ratioCap
 	}
 
+	var outBuf bytes.Buffer
+	initCap := compLen + compLen/4 + 4096
+	if initCap < 4096 {
+		initCap = 4096
+	}
+	if initCap > effectiveLimit+1 {
+		initCap = effectiveLimit + 1
+	}
+	outBuf.Grow(int(initCap))
+
 	limited := io.LimitReader(zr, effectiveLimit+1)
-	out, err := io.ReadAll(limited)
-	if err != nil {
+	if _, err := outBuf.ReadFrom(limited); err != nil {
 		return nil, CompressionStats{}, fmt.Errorf("zlib read: %w", err)
 	}
+	out := outBuf.Bytes()
 	if int64(len(out)) > effectiveLimit {
 		return nil, CompressionStats{
 			CompressedBytes:   compLen,
@@ -185,32 +195,36 @@ func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, Compressio
 
 // extractOctetString handles both primitive OCTET STRING and BER/DER constructed OCTET STRING chunks.
 func extractOctetString(raw []byte) ([]byte, error) {
-	if norm, err := berToDER(raw); err == nil {
-		raw = norm
-	}
-	var rv asn1.RawValue
-	if _, err := asn1.Unmarshal(raw, &rv); err != nil {
+	norm, err := berToDER(raw)
+	if err != nil {
 		return nil, err
 	}
-	if rv.Class != asn1.ClassUniversal || rv.Tag != asn1.TagOctetString {
-		return nil, fmt.Errorf("expected OCTET STRING, got class=%d tag=%d", rv.Class, rv.Tag)
+	if len(norm) < 2 || norm[0] != 0x04 {
+		return nil, fmt.Errorf("expected OCTET STRING, got tag=0x%02x", norm[0])
 	}
-	if !rv.IsCompound {
-		return rv.Bytes, nil
-	}
-	var buf bytes.Buffer
-	inner := rv.Bytes
-	for len(inner) > 0 {
-		var chunk asn1.RawValue
-		next, err := asn1.Unmarshal(inner, &chunk)
-		if err != nil {
-			return nil, err
+	pos := 1
+	l := norm[pos]
+	pos++
+	var contentLen int
+	if l < 0x80 {
+		contentLen = int(l)
+	} else {
+		numOctets := int(l & 0x7f)
+		if numOctets == 0 || numOctets > 4 || pos+numOctets > len(norm) {
+			return nil, fmt.Errorf("%w: invalid OCTET STRING length", ErrInvalidBER)
 		}
-		if chunk.Tag != asn1.TagOctetString {
-			return nil, fmt.Errorf("constructed octet string child tag=%d", chunk.Tag)
+		var v uint64
+		for i := 0; i < numOctets; i++ {
+			v = (v << 8) | uint64(norm[pos+i])
 		}
-		buf.Write(chunk.Bytes)
-		inner = next
+		pos += numOctets
+		if v > uint64(len(norm)-pos) {
+			return nil, fmt.Errorf("%w: OCTET STRING length exceeds buffer", ErrInvalidBER)
+		}
+		contentLen = int(v)
 	}
-	return buf.Bytes(), nil
+	if pos+contentLen > len(norm) {
+		return nil, fmt.Errorf("%w: OCTET STRING truncated", ErrInvalidBER)
+	}
+	return norm[pos : pos+contentLen], nil
 }

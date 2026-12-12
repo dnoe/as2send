@@ -78,8 +78,8 @@ func TestParseSummary850810856997(t *testing.T) {
 	}
 	many.WriteString("SE*262*0001~\nGE*1*1~\nIEA*1*000000001~")
 	longSum, ok := ParseSummary([]byte(many.String()))
-	if !ok || !longSum.SegmentsTruncated || len(longSum.Segments) != maxTokenizedSegments {
-		t.Fatalf("expected truncated segments cap, got truncated=%v len=%d", longSum.SegmentsTruncated, len(longSum.Segments))
+	if !ok || !longSum.SegmentsTruncated || len(longSum.Segments) != maxTokenizedSegments || longSum.TotalSegments != maxTokenizedSegments {
+		t.Fatalf("expected truncated segments cap, got truncated=%v len=%d total=%d", longSum.SegmentsTruncated, len(longSum.Segments), longSum.TotalSegments)
 	}
 
 	if _, ok := ParseSummary([]byte(`{"not":"x12"}`)); ok {

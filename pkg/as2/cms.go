@@ -20,7 +20,6 @@ import (
 	"math/big"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/smallstep/pkcs7"
@@ -35,10 +34,6 @@ const (
 )
 
 var (
-	// pkcs7.ContentEncryptionAlgorithm is a package-level global in smallstep/pkcs7;
-	// encryptMu serializes updates + pkcs7.Encrypt calls to prevent data races.
-	encryptMu sync.Mutex
-
 	ErrSignatureVerification = errors.New("as2: PKCS#7 signature verification failed")
 
 	oidCMSSignedData       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
@@ -96,23 +91,7 @@ func EncryptCMS(plaintext []byte, recipientCert *x509.Certificate, alg CipherAlg
 	if err != nil {
 		return nil, err
 	}
-	if parsedAlg == Cipher3DES {
-		return encrypt3DESCBC(plaintext, recipientCert)
-	}
-
-	encryptMu.Lock()
-	defer encryptMu.Unlock()
-
-	prev := pkcs7.ContentEncryptionAlgorithm
-	switch parsedAlg {
-	case CipherAES256CBC:
-		pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
-	case CipherAES128CBC:
-		pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES128CBC
-	}
-	defer func() { pkcs7.ContentEncryptionAlgorithm = prev }()
-
-	return pkcs7.Encrypt(plaintext, []*x509.Certificate{recipientCert})
+	return encryptCBCCMS(plaintext, recipientCert, parsedAlg)
 }
 
 type cmsEnvelopedData struct {
@@ -139,33 +118,58 @@ type cmsEncryptedContentInfo struct {
 	EncryptedContent           asn1.RawValue `asn1:"tag:0,optional"`
 }
 
-func encrypt3DESCBC(plaintext []byte, recipientCert *x509.Certificate) ([]byte, error) {
+func encryptCBCCMS(plaintext []byte, recipientCert *x509.Certificate, alg CipherAlg) ([]byte, error) {
 	rsaPub, ok := recipientCert.PublicKey.(*rsa.PublicKey)
 	if !ok {
-		return nil, errors.New("3des-cbc encryption requires RSA recipient certificate")
+		return nil, fmt.Errorf("%s encryption requires RSA recipient certificate", alg)
 	}
 
-	cek := make([]byte, 24)
+	var keyLen int
+	var algOID asn1.ObjectIdentifier
+	switch alg {
+	case CipherAES256CBC:
+		keyLen = 32
+		algOID = pkcs7.OIDEncryptionAlgorithmAES256CBC
+	case CipherAES128CBC:
+		keyLen = 16
+		algOID = pkcs7.OIDEncryptionAlgorithmAES128CBC
+	case Cipher3DES:
+		keyLen = 24
+		algOID = pkcs7.OIDEncryptionAlgorithmDESEDE3CBC
+	default:
+		return nil, fmt.Errorf("unsupported cipher algorithm %q", alg)
+	}
+
+	cek := make([]byte, keyLen)
+	defer clear(cek)
 	if _, err := io.ReadFull(rand.Reader, cek); err != nil {
 		return nil, err
 	}
-	blk, err := des.NewTripleDESCipher(cek)
+
+	var blk cipher.Block
+	var err error
+	if alg == Cipher3DES {
+		blk, err = des.NewTripleDESCipher(cek)
+	} else {
+		blk, err = aes.NewCipher(cek)
+	}
 	if err != nil {
 		return nil, err
 	}
-	iv := make([]byte, des.BlockSize)
+
+	bs := blk.BlockSize()
+	iv := make([]byte, bs)
 	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
 		return nil, err
 	}
 
-	padLen := des.BlockSize - (len(plaintext) % des.BlockSize)
-	padded := make([]byte, len(plaintext)+padLen)
-	copy(padded, plaintext)
-	for i := len(plaintext); i < len(padded); i++ {
-		padded[i] = byte(padLen)
+	padLen := bs - (len(plaintext) % bs)
+	ciphertext := make([]byte, len(plaintext)+padLen)
+	copy(ciphertext, plaintext)
+	for i := len(plaintext); i < len(ciphertext); i++ {
+		ciphertext[i] = byte(padLen)
 	}
-	ciphertext := make([]byte, len(padded))
-	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ciphertext, padded)
+	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ciphertext, ciphertext)
 
 	encKey, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, cek)
 	if err != nil {
@@ -195,7 +199,7 @@ func encrypt3DESCBC(plaintext []byte, recipientCert *x509.Certificate) ([]byte, 
 		EncryptedContentInfo: cmsEncryptedContentInfo{
 			ContentType: OIDCMSData,
 			ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{
-				Algorithm:  pkcs7.OIDEncryptionAlgorithmDESEDE3CBC,
+				Algorithm:  algOID,
 				Parameters: asn1.RawValue{FullBytes: ivParam},
 			},
 			EncryptedContent: asn1.RawValue{
@@ -208,7 +212,7 @@ func encrypt3DESCBC(plaintext []byte, recipientCert *x509.Certificate) ([]byte, 
 	}
 	envDER, err := asn1.Marshal(env)
 	if err != nil {
-		return nil, fmt.Errorf("marshal 3DES envelopedData: %w", err)
+		return nil, fmt.Errorf("marshal %s envelopedData: %w", alg, err)
 	}
 	ci := cmsContentInfo{
 		ContentType: oidCMSEnvelopedData,
@@ -238,13 +242,34 @@ type cmsEnvelopedPeek struct {
 
 // IsEnvelopedCMS returns true if der looks like a PKCS#7 EnvelopedData ContentInfo.
 func IsEnvelopedCMS(der []byte) bool {
-	oid, ok := PeekCMSContentTypeOID(der)
-	return ok && oid.Equal(oidCMSEnvelopedData)
+	rawOID, ok := peekCMSContentTypeRawOID(der)
+	return ok && bytes.Equal(rawOID, rawOIDCMSEnvelopedData)
 }
 
 func isSignedCMS(der []byte) bool {
-	oid, ok := PeekCMSContentTypeOID(der)
-	return ok && oid.Equal(oidCMSSignedData)
+	rawOID, ok := peekCMSContentTypeRawOID(der)
+	return ok && bytes.Equal(rawOID, rawOIDCMSSignedData)
+}
+
+func cipherNameFromRawOID(rawOID []byte) (string, bool) {
+	switch {
+	case bytes.Equal(rawOID, rawOIDAES256CBC):
+		return "aes256-cbc", true
+	case bytes.Equal(rawOID, rawOIDAES192CBC):
+		return "aes192-cbc", true
+	case bytes.Equal(rawOID, rawOIDAES128CBC):
+		return "aes128-cbc", true
+	case bytes.Equal(rawOID, rawOID3DESCBC):
+		return "3des-cbc", true
+	case bytes.Equal(rawOID, rawOIDDESCBC):
+		return "des-cbc", true
+	case bytes.Equal(rawOID, rawOIDAES256GCM):
+		return "aes256-gcm", true
+	case bytes.Equal(rawOID, rawOIDAES128GCM):
+		return "aes128-gcm", true
+	default:
+		return "", false
+	}
 }
 
 func cipherNameFromOID(oid asn1.ObjectIdentifier) string {
@@ -268,16 +293,166 @@ func cipherNameFromOID(oid asn1.ObjectIdentifier) string {
 	}
 }
 
-func peekCipherName(der []byte) string {
-	norm := der
-	if conv, err := berToDER(der); err == nil {
-		norm = conv
+func peekTLVHeader(data []byte) (tag byte, constructed bool, hdrLen int, contentLen int, isIndef bool, ok bool) {
+	if len(data) < 2 {
+		return 0, false, 0, 0, false, false
 	}
-	var env cmsEnvelopedPeek
-	if _, err := asn1.Unmarshal(norm, &env); err != nil {
+	tag = data[0]
+	constructed = (tag & 0x20) != 0
+	pos := 1
+	if (tag & 0x1f) == 0x1f {
+		foundEnd := false
+		for pos < len(data) && pos < 6 {
+			b := data[pos]
+			pos++
+			if (b & 0x80) == 0 {
+				foundEnd = true
+				break
+			}
+		}
+		if !foundEnd {
+			return 0, false, 0, 0, false, false
+		}
+	}
+	if pos >= len(data) {
+		return 0, false, 0, 0, false, false
+	}
+	lenByte := data[pos]
+	pos++
+	if lenByte == 0x80 {
+		if !constructed {
+			return 0, false, 0, 0, false, false
+		}
+		return tag, true, pos, 0, true, true
+	}
+	if lenByte < 0x80 {
+		cl := int(lenByte)
+		if cl > len(data)-pos {
+			return 0, false, 0, 0, false, false
+		}
+		return tag, constructed, pos, cl, false, true
+	}
+	numOctets := int(lenByte & 0x7f)
+	if numOctets == 0 || numOctets > 4 || pos+numOctets > len(data) {
+		return 0, false, 0, 0, false, false
+	}
+	var v uint64
+	for i := 0; i < numOctets; i++ {
+		v = (v << 8) | uint64(data[pos+i])
+	}
+	pos += numOctets
+	if v > uint64(len(data)-pos) {
+		return 0, false, 0, 0, false, false
+	}
+	return tag, constructed, pos, int(v), false, true
+}
+
+func enterBERContainer(data []byte) ([]byte, bool) {
+	_, constructed, hdrLen, contentLen, isIndef, ok := peekTLVHeader(data)
+	if !ok || !constructed {
+		return nil, false
+	}
+	if isIndef {
+		return data[hdrLen:], true
+	}
+	return data[hdrLen : hdrLen+contentLen], true
+}
+
+func skipBERElement(data []byte, depth int) ([]byte, bool) {
+	if depth > maxBERDepth {
+		return nil, false
+	}
+	_, _, hdrLen, contentLen, isIndef, ok := peekTLVHeader(data)
+	if !ok {
+		return nil, false
+	}
+	if !isIndef {
+		return data[hdrLen+contentLen:], true
+	}
+	rem := data[hdrLen:]
+	for len(rem) > 0 {
+		if len(rem) >= 2 && rem[0] == 0x00 && rem[1] == 0x00 {
+			return rem[2:], true
+		}
+		var nextOK bool
+		rem, nextOK = skipBERElement(rem, depth+1)
+		if !nextOK {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func peekCipherName(der []byte) string {
+	if len(der) < 2 || der[0] != 0x30 {
 		return "unknown"
 	}
-	return cipherNameFromOID(env.Content.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm)
+	ciBody, ok := enterBERContainer(der)
+	if !ok || len(ciBody) < 2 || ciBody[0] != 0x06 {
+		return "unknown"
+	}
+	rem, ok := skipBERElement(ciBody, 0)
+	if !ok || len(rem) < 2 || rem[0] != 0xA0 {
+		return "unknown"
+	}
+	contentBody, ok := enterBERContainer(rem)
+	if !ok || len(contentBody) < 2 || contentBody[0] != 0x30 {
+		return "unknown"
+	}
+	envBody, ok := enterBERContainer(contentBody)
+	if !ok || len(envBody) < 2 || envBody[0] != 0x02 {
+		return "unknown"
+	}
+	rem, ok = skipBERElement(envBody, 0)
+	if !ok || len(rem) < 2 {
+		return "unknown"
+	}
+	// Optional originatorInfo [0]
+	if rem[0] == 0xA0 || rem[0] == 0x80 {
+		rem, ok = skipBERElement(rem, 0)
+		if !ok || len(rem) < 2 {
+			return "unknown"
+		}
+	}
+	// recipientInfos: SET (0x31) or empty tag-0x00 stub (cmsEnvelopedPeek in tests).
+	if rem[0] == 0x31 {
+		rem, ok = skipBERElement(rem, 0)
+		if !ok || len(rem) < 2 {
+			return "unknown"
+		}
+	} else if rem[0] == 0x00 && rem[1] == 0x00 {
+		rem = rem[2:]
+	} else {
+		return "unknown"
+	}
+	if len(rem) < 2 || rem[0] != 0x30 {
+		return "unknown"
+	}
+	eciBody, ok := enterBERContainer(rem)
+	if !ok || len(eciBody) < 2 || eciBody[0] != 0x06 {
+		return "unknown"
+	}
+	rem, ok = skipBERElement(eciBody, 0)
+	if !ok || len(rem) < 2 || rem[0] != 0x30 {
+		return "unknown"
+	}
+	algBody, ok := enterBERContainer(rem)
+	if !ok || len(algBody) < 2 || algBody[0] != 0x06 {
+		return "unknown"
+	}
+	_, _, hdrLen, contentLen, isIndef, ok := peekTLVHeader(algBody)
+	if !ok || isIndef || contentLen <= 0 || hdrLen+contentLen > len(algBody) {
+		return "unknown"
+	}
+	rawOID := algBody[hdrLen : hdrLen+contentLen]
+	if name, matched := cipherNameFromRawOID(rawOID); matched {
+		return name
+	}
+	var oid asn1.ObjectIdentifier
+	if _, err := asn1.Unmarshal(algBody[:hdrLen+contentLen], &oid); err == nil && len(oid) > 0 {
+		return oid.String()
+	}
+	return "unknown"
 }
 
 type cmsEnvelopedDataFull struct {
@@ -703,17 +878,38 @@ type cmsAttribute struct {
 // If partnerCert is nil (e.g. loopback diagnostic mode), it verifies cryptographic self-consistency
 // using the embedded certificate with TrustedByPartner=false.
 func VerifyDetachedCMS(sigDER, part1Raw []byte, partnerCert *x509.Certificate) VerifyResult {
-	_, res := verifyCMS(sigDER, part1Raw, false, partnerCert)
+	var certs []*x509.Certificate
+	if partnerCert != nil {
+		certs = []*x509.Certificate{partnerCert}
+	}
+	_, res := verifyCMS(sigDER, part1Raw, false, certs)
+	return res
+}
+
+// VerifyDetachedCMSWithCerts verifies a detached PKCS#7 signature once and tests trust
+// against all candidate partner certificates.
+func VerifyDetachedCMSWithCerts(sigDER, part1Raw []byte, partnerCerts []*x509.Certificate) VerifyResult {
+	_, res := verifyCMS(sigDER, part1Raw, false, partnerCerts)
 	return res
 }
 
 // VerifyOpaqueCMS parses and verifies an opaque application/pkcs7-mime (smime-type=signed-data)
 // container, returning the encapsulated content bytes alongside VerifyResult.
 func VerifyOpaqueCMS(sigDER []byte, partnerCert *x509.Certificate) ([]byte, VerifyResult) {
-	return verifyCMS(sigDER, nil, true, partnerCert)
+	var certs []*x509.Certificate
+	if partnerCert != nil {
+		certs = []*x509.Certificate{partnerCert}
+	}
+	return verifyCMS(sigDER, nil, true, certs)
 }
 
-func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCert *x509.Certificate) ([]byte, VerifyResult) {
+// VerifyOpaqueCMSWithCerts parses and verifies an opaque signed-data container once and
+// tests trust against all candidate partner certificates.
+func VerifyOpaqueCMSWithCerts(sigDER []byte, partnerCerts []*x509.Certificate) ([]byte, VerifyResult) {
+	return verifyCMS(sigDER, nil, true, partnerCerts)
+}
+
+func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509.Certificate) ([]byte, VerifyResult) {
 	norm, err := berToDER(sigDER)
 	if err != nil {
 		kind := "detached"
@@ -746,9 +942,18 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCert *x509.Ce
 		content = extracted
 	}
 
+	var candidates []*x509.Certificate
+	for _, pc := range partnerCerts {
+		if pc != nil && !containsCert(candidates, pc) {
+			candidates = append(candidates, pc)
+		}
+	}
+
 	certs := parseEmbeddedCMSCerts(sd.Certificates.Bytes)
-	if partnerCert != nil && !containsCert(certs, partnerCert) {
-		certs = append(certs, partnerCert)
+	for _, pc := range candidates {
+		if !containsCert(certs, pc) {
+			certs = append(certs, pc)
+		}
 	}
 	if len(sd.SignerInfos) == 0 {
 		return content, VerifyResult{Error: "signedData contains no signerInfos"}
@@ -758,8 +963,8 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCert *x509.Ce
 	var fallbackRes *VerifyResult
 
 	for _, si := range sd.SignerInfos {
-		cand := verifySingleSignerInfo(si, &sd, certs, content, partnerCert, now)
-		if partnerCert != nil {
+		cand := verifySingleSignerInfo(si, &sd, certs, content, candidates, now)
+		if len(candidates) > 0 {
 			if cand.Verified && cand.TrustedByPartner {
 				return content, cand
 			}
@@ -796,7 +1001,7 @@ func parseEmbeddedCMSCerts(raw []byte) []*x509.Certificate {
 	return certs
 }
 
-func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.Certificate, content []byte, partnerCert *x509.Certificate, now time.Time) VerifyResult {
+func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.Certificate, content []byte, partnerCerts []*x509.Certificate, now time.Time) VerifyResult {
 	res := VerifyResult{
 		DigestAlgorithm: digestAlgFromOID(si.DigestAlgorithm.Algorithm),
 	}
@@ -854,36 +1059,53 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 	}
 	res.Verified = true
 
-	if partnerCert != nil {
-		if now.Before(partnerCert.NotBefore) {
-			res.Error = fmt.Sprintf("partner certificate is not valid until %s", partnerCert.NotBefore.UTC().Format(time.RFC3339))
-			res.Verified = false
-			return res
-		}
-		if now.After(partnerCert.NotAfter) {
-			res.Error = fmt.Sprintf("partner certificate expired at %s", partnerCert.NotAfter.UTC().Format(time.RFC3339))
-			res.Verified = false
-			return res
-		}
-		if !ee.Equal(partnerCert) {
-			roots := x509.NewCertPool()
-			roots.AddCert(partnerCert)
-			inter := x509.NewCertPool()
-			for _, c := range certs {
-				if c != nil && !c.Equal(ee) && !c.Equal(partnerCert) {
-					inter.AddCert(c)
+	if len(partnerCerts) > 0 {
+		trusted := false
+		trustErr := ""
+		for _, partnerCert := range partnerCerts {
+			if partnerCert == nil {
+				continue
+			}
+			if now.Before(partnerCert.NotBefore) {
+				if trustErr == "" {
+					trustErr = fmt.Sprintf("partner certificate is not valid until %s", partnerCert.NotBefore.UTC().Format(time.RFC3339))
+				}
+				continue
+			}
+			if now.After(partnerCert.NotAfter) {
+				if trustErr == "" {
+					trustErr = fmt.Sprintf("partner certificate expired at %s", partnerCert.NotAfter.UTC().Format(time.RFC3339))
+				}
+				continue
+			}
+			if !ee.Equal(partnerCert) {
+				roots := x509.NewCertPool()
+				roots.AddCert(partnerCert)
+				inter := x509.NewCertPool()
+				for _, c := range certs {
+					if c != nil && !c.Equal(ee) && !c.Equal(partnerCert) {
+						inter.AddCert(c)
+					}
+				}
+				if _, chainErr := ee.Verify(x509.VerifyOptions{
+					Roots:         roots,
+					Intermediates: inter,
+					CurrentTime:   now,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+				}); chainErr != nil {
+					if trustErr == "" {
+						trustErr = fmt.Sprintf("signer certificate does not match configured partner certificate: %v", chainErr)
+					}
+					continue
 				}
 			}
-			if _, chainErr := ee.Verify(x509.VerifyOptions{
-				Roots:         roots,
-				Intermediates: inter,
-				CurrentTime:   now,
-				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-			}); chainErr != nil {
-				res.Error = fmt.Sprintf("signer certificate does not match configured partner certificate: %v", chainErr)
-				res.Verified = false
-				return res
-			}
+			trusted = true
+			break
+		}
+		if !trusted {
+			res.Error = trustErr
+			res.Verified = false
+			return res
 		}
 		if ee.KeyUsage != 0 && (ee.KeyUsage&x509.KeyUsageDigitalSignature) == 0 {
 			res.Warnings = append(res.Warnings, "partner certificate lacks digitalSignature KeyUsage")

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"mime"
 	"mime/quotedprintable"
@@ -243,15 +244,28 @@ func MICsEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(da, db) == 1
 }
 
+// countBareLF counts '\n' bytes not preceded by '\r' with 0 allocations.
+func countBareLF(b []byte) int {
+	bareLFs := 0
+	pos := 0
+	for pos < len(b) {
+		rel := bytes.IndexByte(b[pos:], '\n')
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		if idx == 0 || b[idx-1] != '\r' {
+			bareLFs++
+		}
+		pos = idx + 1
+	}
+	return bareLFs
+}
+
 // CanonicalizeCRLF converts bare '\n' bytes (not preceded by '\r') into '\r\n'
 // and returns the canonicalized slice along with the count of bare LFs found.
 func CanonicalizeCRLF(raw []byte) ([]byte, int) {
-	bareLFs := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\n' && (i == 0 || raw[i-1] != '\r') {
-			bareLFs++
-		}
-	}
+	bareLFs := countBareLF(raw)
 	if bareLFs == 0 {
 		return raw, 0
 	}
@@ -266,8 +280,24 @@ func CanonicalizeCRLF(raw []byte) ([]byte, int) {
 	return out, bareLFs
 }
 
+func newMICHash(canonAlg string) hash.Hash {
+	switch canonAlg {
+	case "sha-256":
+		return sha256.New()
+	case "sha-384":
+		return sha512.New384()
+	case "sha-512":
+		return sha512.New()
+	case "sha-1":
+		return sha1.New()
+	default:
+		return sha256.New()
+	}
+}
+
 // ComputeDualMIC computes both the wire MIC and a CRLF-canonicalized MIC so loopback diagnostics
-// can pinpoint broken senders transmitting bare LF instead of CRLF.
+// can pinpoint broken senders transmitting bare LF instead of CRLF, streaming canonicalized bytes
+// directly into the hash without allocating a full payload copy.
 func ComputeDualMIC(raw []byte, alg string) (DualMICResult, error) {
 	canonAlg, err := NormalizeMICAlg(alg)
 	if err != nil {
@@ -277,13 +307,32 @@ func ComputeDualMIC(raw []byte, alg string) (DualMICResult, error) {
 	if err != nil {
 		return DualMICResult{}, err
 	}
-	canonBytes, bareLFs := CanonicalizeCRLF(raw)
+	bareLFs := countBareLF(raw)
 	canonMIC := rawMIC
 	if bareLFs > 0 {
-		canonMIC, err = ComputeMIC(canonBytes, canonAlg)
-		if err != nil {
-			return DualMICResult{}, err
+		h := newMICHash(canonAlg)
+		var crlf = [2]byte{'\r', '\n'}
+		pos := 0
+		for pos < len(raw) {
+			rel := bytes.IndexByte(raw[pos:], '\n')
+			if rel < 0 {
+				_, _ = h.Write(raw[pos:])
+				break
+			}
+			idx := pos + rel
+			if idx == 0 || raw[idx-1] != '\r' {
+				if idx > pos {
+					_, _ = h.Write(raw[pos:idx])
+				}
+				_, _ = h.Write(crlf[:])
+			} else {
+				_, _ = h.Write(raw[pos : idx+1])
+			}
+			pos = idx + 1
 		}
+		var sumBuf [sha512.Size]byte
+		sum := h.Sum(sumBuf[:0])
+		canonMIC = base64.StdEncoding.EncodeToString(sum) + ", " + canonAlg
 	}
 	return DualMICResult{
 		Algorithm:     canonAlg,
@@ -541,6 +590,9 @@ func decodeTransferBytes(body []byte, cte string) ([]byte, error) {
 		if len(body) > 0 && body[0] == 0x30 {
 			return body, nil
 		}
+		if first, ok := firstNonWSByte(body); !ok || first != 'M' {
+			return body, nil
+		}
 		cleaned := stripWhitespace(body)
 		if out, err := base64.StdEncoding.DecodeString(string(cleaned)); err == nil && len(out) > 0 && out[0] == 0x30 {
 			return out, nil
@@ -575,6 +627,16 @@ func decodePayloadTransferEncoding(body []byte, cte string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("unsupported Content-Transfer-Encoding %q", cte)
 	}
+}
+
+func firstNonWSByte(b []byte) (byte, bool) {
+	for _, c := range b {
+		if c == '\r' || c == '\n' || c == ' ' || c == '\t' {
+			continue
+		}
+		return c, true
+	}
+	return 0, false
 }
 
 func stripWhitespace(b []byte) []byte {

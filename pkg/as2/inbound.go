@@ -15,10 +15,11 @@ type InboundRequest struct {
 	RawBody          []byte
 	StationCert      *x509.Certificate
 	StationKey       crypto.PrivateKey
-	PartnerCert      *x509.Certificate // Optional in loopback mode
-	ExpectedAS2To    string            // Enforced outside LoopbackMode when set
-	RequireSigned    bool              // Enforced outside LoopbackMode
-	RequireEncrypted bool              // Enforced outside LoopbackMode
+	PartnerCert      *x509.Certificate   // Optional in loopback mode
+	PartnerCerts     []*x509.Certificate // Optional additional/rollover partner certs
+	ExpectedAS2To    string              // Enforced outside LoopbackMode when set
+	RequireSigned    bool                // Enforced outside LoopbackMode
+	RequireEncrypted bool                // Enforced outside LoopbackMode
 	LoopbackMode     bool
 	MaxDecompSize    int64
 }
@@ -166,6 +167,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	}
 
 	// Step 3: Verify multipart/signed (or opaque pkcs7-mime signed-data) without re-serializing Part 1 bytes.
+	partnerCerts := collectPartnerCerts(req.PartnerCert, req.PartnerCerts)
 	mediaType, ctParams, _ := mime.ParseMediaType(currentCT)
 	switch {
 	case strings.EqualFold(mediaType, "multipart/signed"):
@@ -196,7 +198,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			}
 		}
 
-		vr := VerifyDetachedCMS(sp.SignatureDER, sp.Part1Raw, req.PartnerCert)
+		vr := VerifyDetachedCMSWithCerts(sp.SignatureDER, sp.Part1Raw, partnerCerts)
 		micAlg := requestedMicAlg
 		if vr.DigestAlgorithm != "" {
 			if ctMicAlg != "" && ctMicAlg != vr.DigestAlgorithm {
@@ -206,15 +208,27 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			micAlg = vr.DigestAlgorithm
 		}
 
-		dual, err := ComputeDualMIC(sp.Part1Raw, micAlg)
+		// Unwrap Part 1 MIME entity BEFORE ComputeDualMIC so compressed/binary payloads skip CRLF scanning.
+		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(sp.Part1Raw)
 		if err != nil {
-			dual, _ = ComputeDualMIC(sp.Part1Raw, "sha-256")
+			return finishInboundFailure(res, req,
+				"processed/Error: unexpected-processing-error",
+				"Malformed signed Part 1 MIME entity.",
+				fmt.Sprintf("split signed part1 MIME entity: %v", err),
+				micAlg,
+			)
 		}
+		p1CT := ExtractRawHeader(p1Hdr, "Content-Type")
+		p1CTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(p1Hdr, "Content-Transfer-Encoding")))
+		isBinaryPart1 := isBinaryPayload(p1CT, p1Body)
+		skipCanon := isBinaryPart1 && countBareLF(p1Hdr) == 0
+
+		dual := computeInboundDualMIC(sp.Part1Raw, micAlg, skipCanon)
 		res.DualMIC = dual
 
 		if !vr.Verified && dual.CRLFViolation {
 			canonBytes, _ := CanonicalizeCRLF(sp.Part1Raw)
-			canonVR := VerifyDetachedCMS(sp.SignatureDER, canonBytes, req.PartnerCert)
+			canonVR := VerifyDetachedCMSWithCerts(sp.SignatureDER, canonBytes, partnerCerts)
 			if canonVR.Verified {
 				res.CanonicalSigPassed = true
 				res.DiagnosticWarnings = append(res.DiagnosticWarnings,
@@ -227,27 +241,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 		res.SignatureVerify = vr
 
-		// Unwrap Part 1 MIME entity (which may itself be compressed-data in sign-then-compress mode).
-		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(sp.Part1Raw)
-		if err != nil {
-			return finishInboundFailure(res, req,
-				"processed/Error: unexpected-processing-error",
-				"Malformed signed Part 1 MIME entity.",
-				fmt.Sprintf("split signed part1 MIME entity: %v", err),
-				dual.Algorithm,
-			)
-		}
-		p1CT := ExtractRawHeader(p1Hdr, "Content-Type")
-		p1CTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(p1Hdr, "Content-Transfer-Encoding")))
-		isBinaryPart1 := isBinaryPayload(p1CT, p1Body)
-		if vr.Verified && isBinaryPart1 {
-			_, hdrBareLFs := CanonicalizeCRLF(p1Hdr)
-			if hdrBareLFs == 0 {
-				res.DualMIC.BareLFCount = 0
-				res.DualMIC.CRLFViolation = false
-				res.DualMIC.CanonicalMIC = res.DualMIC.RawMIC
-			}
-		} else if vr.Verified && dual.CRLFViolation {
+		if vr.Verified && dual.CRLFViolation {
 			res.DiagnosticWarnings = append(res.DiagnosticWarnings,
 				fmt.Sprintf("Sender transmitted %d bare LF line endings in signed Part 1 (raw MIC=%s vs CRLF MIC=%s).",
 					dual.BareLFCount, dual.RawMIC, dual.CanonicalMIC))
@@ -295,7 +289,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	case shouldTreatAsOpaqueSigned(currentCT, currentBytes, currentCTE):
 		res.Signed = true
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
-		content, vr := VerifyOpaqueCMS(der, req.PartnerCert)
+		content, vr := VerifyOpaqueCMSWithCerts(der, partnerCerts)
 		micAlg := requestedMicAlg
 		if vr.DigestAlgorithm != "" {
 			micAlg = vr.DigestAlgorithm
@@ -304,11 +298,16 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			res.DiagnosticWarnings = append(res.DiagnosticWarnings, vr.Warnings...)
 		}
 		res.SignatureVerify = vr
-		dual, _ := ComputeDualMIC(content, micAlg)
-		res.DualMIC = dual
 
-		// Unwrap RFC 3274 CompressedData inside opaque SignedData (headerless or MIME-wrapped).
+		var dual DualMICResult
+		var innerHdr, innerBody []byte
+		var splitErr error
+		var hasMIMEHeaders bool
+
+		// Inspect binary/compressed content BEFORE ComputeDualMIC to avoid scanning binary payloads.
 		if IsCompressedCMS(content) {
+			dual = computeInboundDualMIC(content, micAlg, true)
+			res.DualMIC = dual
 			decomp, stats, dErr := DecompressCMS(content, 0, req.MaxDecompSize)
 			if dErr != nil {
 				return finishInboundFailure(res, req,
@@ -321,15 +320,21 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			res.Compressed = true
 			res.CompressionStats = stats
 			content = decomp
-			if vr.Verified {
-				res.DualMIC.BareLFCount = 0
-				res.DualMIC.CRLFViolation = false
-				res.DualMIC.CanonicalMIC = res.DualMIC.RawMIC
+			innerHdr, innerBody, _, splitErr = SplitRawMIMEEntity(content)
+			hasMIMEHeaders = splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "")
+		} else {
+			innerHdr, innerBody, _, splitErr = SplitRawMIMEEntity(content)
+			hasMIMEHeaders = splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "")
+			skipCanon := false
+			if hasMIMEHeaders {
+				innerCT := ExtractRawHeader(innerHdr, "Content-Type")
+				skipCanon = isBinaryPayload(innerCT, innerBody) && countBareLF(innerHdr) == 0
 			}
+			dual = computeInboundDualMIC(content, micAlg, skipCanon)
+			res.DualMIC = dual
 		}
 
-		innerHdr, innerBody, _, splitErr := SplitRawMIMEEntity(content)
-		if splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "") {
+		if hasMIMEHeaders {
 			innerCT := ExtractRawHeader(innerHdr, "Content-Type")
 			innerCTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(innerHdr, "Content-Transfer-Encoding")))
 			if isPKCS7CompressedHeader(innerCT) || IsCompressedCMS(innerBody) {
@@ -358,14 +363,6 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 				innerCT = ExtractRawHeader(dHdr, "Content-Type")
 				innerCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
 				innerBody = dBody
-				if vr.Verified {
-					_, hdrBareLFs := CanonicalizeCRLF(innerHdr)
-					if hdrBareLFs == 0 {
-						res.DualMIC.BareLFCount = 0
-						res.DualMIC.CRLFViolation = false
-						res.DualMIC.CanonicalMIC = res.DualMIC.RawMIC
-					}
-				}
 			}
 			decodedBody, cteErr := decodePayloadTransferEncoding(innerBody, innerCTE)
 			if cteErr != nil {
@@ -563,6 +560,9 @@ func shouldAttemptDecompress(ct string, raw []byte, cte string) bool {
 			return IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
 		}
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "multipart/") {
+		return false
+	}
 	return isPKCS7CompressedHeader(ct) || IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
 }
 
@@ -721,4 +721,46 @@ func extractFilename(rawHeaders []byte, contentType, fallbackCD string) string {
 		return params["name"]
 	}
 	return ""
+}
+
+func collectPartnerCerts(primary *x509.Certificate, extra []*x509.Certificate) []*x509.Certificate {
+	if primary == nil && len(extra) == 0 {
+		return nil
+	}
+	out := make([]*x509.Certificate, 0, 1+len(extra))
+	if primary != nil {
+		out = append(out, primary)
+	}
+	for _, c := range extra {
+		if c != nil && !containsCert(out, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func computeInboundDualMIC(raw []byte, micAlg string, skipCanon bool) DualMICResult {
+	if skipCanon {
+		canonAlg, err := NormalizeMICAlg(micAlg)
+		if err != nil {
+			canonAlg = "sha-256"
+		}
+		rawMIC, err := ComputeMIC(raw, canonAlg)
+		if err != nil {
+			canonAlg = "sha-256"
+			rawMIC, _ = ComputeMIC(raw, canonAlg)
+		}
+		return DualMICResult{
+			Algorithm:     canonAlg,
+			RawMIC:        rawMIC,
+			CanonicalMIC:  rawMIC,
+			BareLFCount:   0,
+			CRLFViolation: false,
+		}
+	}
+	dual, err := ComputeDualMIC(raw, micAlg)
+	if err != nil {
+		dual, _ = ComputeDualMIC(raw, "sha-256")
+	}
+	return dual
 }
