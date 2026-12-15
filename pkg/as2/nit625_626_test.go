@@ -460,13 +460,16 @@ func TestNIT626CMSInteropAndOIDDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	oaepParamsDER, _ := asn1.Marshal(cmsRSAOAEPParams{
-		HashFunc:    cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue},
-		MaskGenFunc: cmsAlgorithmIdentifier{Algorithm: oidMGF1, Parameters: asn1.RawValue{FullBytes: func() []byte { b, _ := asn1.Marshal(cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue}); return b }()}},
+		HashFunc: cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue},
+		MaskGenFunc: cmsAlgorithmIdentifier{Algorithm: oidMGF1, Parameters: asn1.RawValue{FullBytes: func() []byte {
+			b, _ := asn1.Marshal(cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue})
+			return b
+		}()}},
 	})
 	ivDER, _ := asn1.Marshal(iv)
 	kt := cmsKeyTransRecipientInfoFull{
-		Version: 2,
-		RID:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: false, Bytes: stCert.SubjectKeyId},
+		Version:                2,
+		RID:                    asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: false, Bytes: stCert.SubjectKeyId},
 		KeyEncryptionAlgorithm: cmsAlgorithmIdentifier{Algorithm: oidRSAESOAEP, Parameters: asn1.RawValue{FullBytes: oaepParamsDER}},
 		EncryptedKey:           encKey,
 	}

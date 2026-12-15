@@ -16,6 +16,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
       - run: go vet ./...
       - if: runner.os != 'Windows'
         run: go test -count=1 -race ./...
@@ -43,6 +51,10 @@ jobs:
           go test -run=^$ -fuzz=FuzzExtractSignedParts -fuzztime=3s ./pkg/as2
           go test -run=^$ -fuzz=FuzzDecompressCMS -fuzztime=3s ./pkg/as2
           go test -run=^$ -fuzz=FuzzParseMDN -fuzztime=3s ./pkg/as2
+          go test -run=^$ -fuzz=FuzzExtractMultipartParts -fuzztime=2s ./pkg/as2
+          go test -run=^$ -fuzz=FuzzSplitRawMIMEEntity -fuzztime=2s ./pkg/as2
+          go test -run=^$ -fuzz=FuzzBerToDER -fuzztime=2s ./pkg/as2
+          go test -run=^$ -fuzz=FuzzProcessInbound -fuzztime=2s ./pkg/as2
           go test -run=^$ -fuzz=FuzzParseSummary -fuzztime=3s ./pkg/x12
           go test -run=^$ -fuzz=FuzzReorderFlags -fuzztime=3s ./cmd/as2send
       - name: Run benchmark smoke tests
