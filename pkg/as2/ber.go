@@ -15,9 +15,10 @@ var ErrInvalidBER = errors.New("as2: malformed or oversized ASN.1 BER encoding")
 
 // Pre-encoded DER OID value bytes (content octets after 0x06 <len>) for 0-alloc CMS/cipher scanning.
 var (
-	rawOIDCMSSignedData     = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02}             // 1.2.840.113549.1.7.2
-	rawOIDCMSEnvelopedData  = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03}             // 1.2.840.113549.1.7.3
-	rawOIDCMSCompressedData = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x09} // 1.2.840.113549.1.9.16.1.9
+	rawOIDCMSSignedData        = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02}             // 1.2.840.113549.1.7.2
+	rawOIDCMSEnvelopedData     = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03}             // 1.2.840.113549.1.7.3
+	rawOIDCMSCompressedData    = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x09} // 1.2.840.113549.1.9.16.1.9
+	rawOIDCMSAuthEnvelopedData = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x17} // 1.2.840.113549.1.9.16.1.23
 
 	rawOIDAES256CBC = []byte{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a} // 2.16.840.1.101.3.4.1.42
 	rawOIDAES192CBC = []byte{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16} // 2.16.840.1.101.3.4.1.22
@@ -25,6 +26,7 @@ var (
 	rawOID3DESCBC   = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07}       // 1.2.840.113549.3.7
 	rawOIDDESCBC    = []byte{0x2b, 0x0e, 0x03, 0x02, 0x07}                         // 1.3.14.3.2.7
 	rawOIDAES256GCM = []byte{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2e} // 2.16.840.1.101.3.4.1.46
+	rawOIDAES192GCM = []byte{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1a} // 2.16.840.1.101.3.4.1.26
 	rawOIDAES128GCM = []byte{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x06} // 2.16.840.1.101.3.4.1.6
 )
 
@@ -414,9 +416,8 @@ func peekCMSContentTypeOIDTLV(raw []byte) (tlv []byte, val []byte, ok bool) {
 	if l == 0x80 {
 		// Indefinite outer SEQUENCE length: next TLV starts immediately at pos.
 	} else if l < 0x80 {
-		if int(l) > len(raw)-pos {
-			return nil, nil, false
-		}
+		// Short definite length: outer container may be a 72-byte base64-decoded prefix;
+		// validate OID TLV bounds below rather than requiring the full outer payload.
 	} else {
 		numOctets := int(l & 0x7f)
 		if numOctets == 0 || numOctets > 4 || pos+numOctets > len(raw) {
@@ -427,7 +428,7 @@ func peekCMSContentTypeOIDTLV(raw []byte) (tlv []byte, val []byte, ok bool) {
 			v = (v << 8) | uint64(raw[pos+i])
 		}
 		pos += numOctets
-		if v > uint64(len(raw)-pos) {
+		if v > maxBERBytes {
 			return nil, nil, false
 		}
 	}

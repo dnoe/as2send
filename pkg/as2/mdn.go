@@ -224,21 +224,43 @@ func ParseMDN(contentType string, body []byte, verifyCert *x509.Certificate) (*P
 		if err != nil {
 			continue
 		}
-		pCT := strings.ToLower(ExtractRawHeader(hdr, "Content-Type"))
+		rawPCT := ExtractRawHeader(hdr, "Content-Type")
+		pCT := strings.ToLower(strings.TrimSpace(rawPCT))
+		if mt, _, mtErr := mime.ParseMediaType(rawPCT); mtErr == nil && mt != "" {
+			pCT = strings.ToLower(strings.TrimSpace(mt))
+		}
 		pCTE := ExtractRawHeader(hdr, "Content-Transfer-Encoding")
 		decodedBody, decErr := decodePayloadTransferEncoding(pBody, pCTE)
 		if decErr != nil {
 			return nil, fmt.Errorf("decode MDN part (%s): %w", pCT, decErr)
 		}
 		switch {
-		case strings.HasPrefix(pCT, "text/plain"):
+		case pCT == "text/plain" || strings.HasPrefix(pCT, "text/plain;"):
 			out.HumanText = strings.TrimSpace(string(decodedBody))
-		case strings.HasPrefix(pCT, "message/disposition-notification"):
+		case pCT == "message/disposition-notification" || strings.HasPrefix(pCT, "message/disposition-notification;"):
+			origIDs := ExtractRawHeaderAll(decodedBody, "Original-Message-ID")
+			if len(origIDs) > 1 {
+				return nil, fmt.Errorf("duplicate Original-Message-ID headers in MDN")
+			}
+			disps := ExtractRawHeaderAll(decodedBody, "Disposition")
+			if len(disps) > 1 {
+				return nil, fmt.Errorf("duplicate Disposition headers in MDN")
+			}
+			mics := ExtractRawHeaderAll(decodedBody, "Received-Content-MIC")
+			if len(mics) > 1 {
+				return nil, fmt.Errorf("duplicate Received-Content-MIC headers in MDN")
+			}
 			out.ReportingUA = ExtractRawHeader(decodedBody, "Reporting-UA")
 			out.FinalRecipient = ExtractRawHeader(decodedBody, "Final-Recipient")
-			out.OriginalMessageID = ExtractRawHeader(decodedBody, "Original-Message-ID")
-			out.Disposition = ExtractRawHeader(decodedBody, "Disposition")
-			out.ReceivedMIC = ExtractRawHeader(decodedBody, "Received-Content-MIC")
+			if len(origIDs) == 1 {
+				out.OriginalMessageID = origIDs[0]
+			}
+			if len(disps) == 1 {
+				out.Disposition = disps[0]
+			}
+			if len(mics) == 1 {
+				out.ReceivedMIC = mics[0]
+			}
 		}
 	}
 	return out, nil

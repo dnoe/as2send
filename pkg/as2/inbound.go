@@ -3,6 +3,7 @@ package as2
 import (
 	"crypto"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"mime"
@@ -64,7 +65,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	}
 
 	dno := strings.ToLower(req.Headers.Get("Disposition-Notification-Options"))
-	dnoSignedReq, requestedMicAlg, dnoErrDisp, dnoErrDetail := parseDispositionNotificationOptions(dno)
+	dnoSignedReq, requestedMicAlg, dnoHasMicAlg, dnoErrDisp, dnoErrDetail := parseDispositionNotificationOptions(dno)
 
 	res := &InboundResult{
 		AS2From:            as2From,
@@ -115,23 +116,22 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		res.EncryptionCipher = cipherName
 		lastUnwrappedMIME = plain
 
-		hdr, body, bare, err := SplitRawMIMEEntity(plain)
-		if err != nil {
-			return finishInboundFailure(res, req,
-				"processed/Error: unexpected-processing-error",
-				"Malformed MIME entity inside decrypted AS2 payload.",
-				fmt.Sprintf("split decrypted MIME entity: %v", err),
-				requestedMicAlg,
-			)
+		if hdr, body, bare, splitErr := SplitRawMIMEEntity(plain); splitErr == nil && looksLikeMIMEHeaderBlock(hdr) {
+			if bare {
+				res.DiagnosticWarnings = append(res.DiagnosticWarnings, "Decrypted inner MIME entity uses bare LF instead of CRLF")
+			}
+			lastHeaders = hdr
+			currentCT = ExtractRawHeader(hdr, "Content-Type")
+			currentCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(hdr, "Content-Transfer-Encoding")))
+			currentCD = ExtractRawHeader(hdr, "Content-Disposition")
+			currentBytes = body
+		} else {
+			lastHeaders = nil
+			currentCT = ""
+			currentCTE = ""
+			currentCD = ""
+			currentBytes = plain
 		}
-		if bare {
-			res.DiagnosticWarnings = append(res.DiagnosticWarnings, "Decrypted inner MIME entity uses bare LF instead of CRLF")
-		}
-		lastHeaders = hdr
-		currentCT = ExtractRawHeader(hdr, "Content-Type")
-		currentCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(hdr, "Content-Transfer-Encoding")))
-		currentCD = ExtractRawHeader(hdr, "Content-Disposition")
-		currentBytes = body
 	}
 
 	// Step 2: Decompress RFC 3274 CompressedData if outer compressed-then-signed or compressed-only.
@@ -139,6 +139,14 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		decomp, stats, err := DecompressCMS(der, 0, req.MaxDecompSize)
 		if err != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					fmt.Sprintf("decompress inbound AS2: %v", err),
+					requestedMicAlg,
+				)
+			}
 			return finishInboundFailure(res, req,
 				"processed/Error: decompression-failed",
 				"AS2 payload decompression failed.",
@@ -150,20 +158,19 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		res.CompressionStats = stats
 		lastUnwrappedMIME = decomp
 
-		hdr, body, _, err := SplitRawMIMEEntity(decomp)
-		if err != nil {
-			return finishInboundFailure(res, req,
-				"processed/Error: unexpected-processing-error",
-				"Malformed MIME entity inside decompressed AS2 payload.",
-				fmt.Sprintf("split decompressed MIME entity: %v", err),
-				requestedMicAlg,
-			)
+		if hdr, body, _, splitErr := SplitRawMIMEEntity(decomp); splitErr == nil && looksLikeMIMEHeaderBlock(hdr) {
+			lastHeaders = hdr
+			currentCT = ExtractRawHeader(hdr, "Content-Type")
+			currentCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(hdr, "Content-Transfer-Encoding")))
+			currentCD = ExtractRawHeader(hdr, "Content-Disposition")
+			currentBytes = body
+		} else {
+			lastHeaders = nil
+			currentCT = ""
+			currentCTE = ""
+			currentCD = ""
+			currentBytes = decomp
 		}
-		lastHeaders = hdr
-		currentCT = ExtractRawHeader(hdr, "Content-Type")
-		currentCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(hdr, "Content-Transfer-Encoding")))
-		currentCD = ExtractRawHeader(hdr, "Content-Disposition")
-		currentBytes = body
 	}
 
 	// Step 3: Verify multipart/signed (or opaque pkcs7-mime signed-data) without re-serializing Part 1 bytes.
@@ -172,6 +179,14 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	switch {
 	case strings.EqualFold(mediaType, "multipart/signed"):
 		if proto := strings.ToLower(strings.TrimSpace(ctParams["protocol"])); proto != "" && !strings.Contains(proto, "pkcs7-signature") {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					fmt.Sprintf("unsupported multipart/signed protocol %q", proto),
+					requestedMicAlg,
+				)
+			}
 			return finishInboundFailure(res, req,
 				"failed/Failure: unsupported-format",
 				"Unsupported multipart/signed protocol.",
@@ -182,6 +197,14 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		res.Signed = true
 		sp, err := ExtractSignedParts(currentCT, currentBytes)
 		if err != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					fmt.Sprintf("extract signed parts: %v", err),
+					requestedMicAlg,
+				)
+			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
 				"Malformed multipart/signed AS2 body.",
@@ -194,7 +217,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		if sp.MicAlg != "" {
 			if norm, normErr := NormalizeMICAlg(sp.MicAlg); normErr == nil {
 				ctMicAlg = norm
-				requestedMicAlg = norm
+				if !dnoHasMicAlg {
+					requestedMicAlg = norm
+				}
 			}
 		}
 
@@ -205,12 +230,22 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 				res.DiagnosticWarnings = append(res.DiagnosticWarnings,
 					fmt.Sprintf("multipart/signed micalg=%s differs from SignerInfo digest OID %s; using %s for Received-Content-MIC.", ctMicAlg, vr.DigestAlgorithm, vr.DigestAlgorithm))
 			}
-			micAlg = vr.DigestAlgorithm
+			if !dnoHasMicAlg {
+				micAlg = vr.DigestAlgorithm
+			}
 		}
 
 		// Unwrap Part 1 MIME entity BEFORE ComputeDualMIC so compressed/binary payloads skip CRLF scanning.
 		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(sp.Part1Raw)
 		if err != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					fmt.Sprintf("split signed part1 MIME entity: %v", err),
+					micAlg,
+				)
+			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
 				"Malformed signed Part 1 MIME entity.",
@@ -220,7 +255,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 		p1CT := ExtractRawHeader(p1Hdr, "Content-Type")
 		p1CTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(p1Hdr, "Content-Transfer-Encoding")))
-		isBinaryPart1 := isBinaryPayload(p1CT, p1Body)
+		isBinaryPart1 := isBinaryPayload(p1CT, p1CTE, p1Body)
 		skipCanon := isBinaryPart1 && countBareLF(p1Hdr) == 0
 
 		dual := computeInboundDualMIC(sp.Part1Raw, micAlg, skipCanon)
@@ -246,7 +281,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 				fmt.Sprintf("Sender transmitted %d bare LF line endings in signed Part 1 (raw MIC=%s vs CRLF MIC=%s).",
 					dual.BareLFCount, dual.RawMIC, dual.CanonicalMIC))
 		}
-		if isPKCS7CompressedHeader(p1CT) || IsCompressedCMS(p1Body) {
+		if isPKCS7CompressedHeader(p1CT) || IsCompressedCMS(peekUnwrappedPrefix(p1Body, p1CTE)) {
 			der := unwrapBinaryOrBase64(p1Body, p1CTE)
 			decomp, stats, err := DecompressCMS(der, 0, req.MaxDecompSize)
 			if err != nil {
@@ -259,19 +294,17 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			}
 			res.Compressed = true
 			res.CompressionStats = stats
-			dHdr, dBody, _, err := SplitRawMIMEEntity(decomp)
-			if err != nil {
-				return finishInboundFailure(res, req,
-					"processed/Error: unexpected-processing-error",
-					"Malformed MIME entity inside compressed signed payload.",
-					fmt.Sprintf("split decompressed inner MIME entity: %v", err),
-					dual.Algorithm,
-				)
+			if dHdr, dBody, _, splitErr := SplitRawMIMEEntity(decomp); splitErr == nil && looksLikeMIMEHeaderBlock(dHdr) {
+				p1Hdr = dHdr
+				p1CT = ExtractRawHeader(dHdr, "Content-Type")
+				p1CTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
+				p1Body = dBody
+			} else {
+				p1Hdr = nil
+				p1CT = ""
+				p1CTE = ""
+				p1Body = decomp
 			}
-			p1Hdr = dHdr
-			p1CT = ExtractRawHeader(dHdr, "Content-Type")
-			p1CTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
-			p1Body = dBody
 		}
 		decodedBody, cteErr := decodePayloadTransferEncoding(p1Body, p1CTE)
 		if cteErr != nil {
@@ -291,7 +324,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		content, vr := VerifyOpaqueCMSWithCerts(der, partnerCerts)
 		micAlg := requestedMicAlg
-		if vr.DigestAlgorithm != "" {
+		if vr.DigestAlgorithm != "" && !dnoHasMicAlg {
 			micAlg = vr.DigestAlgorithm
 		}
 		if len(vr.Warnings) > 0 {
@@ -321,14 +354,15 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			res.CompressionStats = stats
 			content = decomp
 			innerHdr, innerBody, _, splitErr = SplitRawMIMEEntity(content)
-			hasMIMEHeaders = splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "")
+			hasMIMEHeaders = splitErr == nil && looksLikeMIMEHeaderBlock(innerHdr)
 		} else {
 			innerHdr, innerBody, _, splitErr = SplitRawMIMEEntity(content)
-			hasMIMEHeaders = splitErr == nil && (ExtractRawHeader(innerHdr, "Content-Type") != "" || ExtractRawHeader(innerHdr, "Content-Disposition") != "")
+			hasMIMEHeaders = splitErr == nil && looksLikeMIMEHeaderBlock(innerHdr)
 			skipCanon := false
 			if hasMIMEHeaders {
 				innerCT := ExtractRawHeader(innerHdr, "Content-Type")
-				skipCanon = isBinaryPayload(innerCT, innerBody) && countBareLF(innerHdr) == 0
+				innerCTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(innerHdr, "Content-Transfer-Encoding")))
+				skipCanon = isBinaryPayload(innerCT, innerCTE, innerBody) && countBareLF(innerHdr) == 0
 			}
 			dual = computeInboundDualMIC(content, micAlg, skipCanon)
 			res.DualMIC = dual
@@ -337,7 +371,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		if hasMIMEHeaders {
 			innerCT := ExtractRawHeader(innerHdr, "Content-Type")
 			innerCTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(innerHdr, "Content-Transfer-Encoding")))
-			if isPKCS7CompressedHeader(innerCT) || IsCompressedCMS(innerBody) {
+			if isPKCS7CompressedHeader(innerCT) || IsCompressedCMS(peekUnwrappedPrefix(innerBody, innerCTE)) {
 				cDER := unwrapBinaryOrBase64(innerBody, innerCTE)
 				decomp, stats, dErr := DecompressCMS(cDER, 0, req.MaxDecompSize)
 				if dErr != nil {
@@ -350,19 +384,17 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 				}
 				res.Compressed = true
 				res.CompressionStats = stats
-				dHdr, dBody, _, sErr := SplitRawMIMEEntity(decomp)
-				if sErr != nil {
-					return finishInboundFailure(res, req,
-						"processed/Error: unexpected-processing-error",
-						"Malformed MIME entity inside compressed opaque signed payload.",
-						fmt.Sprintf("split decompressed opaque signed MIME entity: %v", sErr),
-						dual.Algorithm,
-					)
+				if dHdr, dBody, _, sErr := SplitRawMIMEEntity(decomp); sErr == nil && looksLikeMIMEHeaderBlock(dHdr) {
+					innerHdr = dHdr
+					innerCT = ExtractRawHeader(dHdr, "Content-Type")
+					innerCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
+					innerBody = dBody
+				} else {
+					innerHdr = nil
+					innerCT = ""
+					innerCTE = ""
+					innerBody = decomp
 				}
-				innerHdr = dHdr
-				innerCT = ExtractRawHeader(dHdr, "Content-Type")
-				innerCTE = strings.ToLower(strings.TrimSpace(ExtractRawHeader(dHdr, "Content-Transfer-Encoding")))
-				innerBody = dBody
 			}
 			decodedBody, cteErr := decodePayloadTransferEncoding(innerBody, innerCTE)
 			if cteErr != nil {
@@ -382,6 +414,23 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 
 	default:
+		if isPKCS7, _ := pkcs7HeaderSMIMEType(currentCT); isPKCS7 {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					fmt.Sprintf("unsupported inner pkcs7-mime Content-Type %q", currentCT),
+					requestedMicAlg,
+				)
+			}
+			return finishInboundFailure(res, req,
+				"failed/Failure: unsupported-format",
+				"Unsupported PKCS#7/CMS media type or ContentInfo OID.",
+				fmt.Sprintf("unsupported pkcs7-mime Content-Type %q", currentCT),
+				requestedMicAlg,
+			)
+		}
+
 		// RFC 4130 §7.3.1 / RFC 5402: on encrypted-unsigned or compressed-unsigned messages,
 		// MIC covers the decrypted/uncompressed MIME entity (headers + CRLFCRLF + body).
 		micSourceBytes := req.RawBody
@@ -396,6 +445,14 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 
 		decodedBody, cteErr := decodePayloadTransferEncoding(currentBytes, currentCTE)
 		if cteErr != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					cteErr.Error(),
+					dual.Algorithm,
+				)
+			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
 				"Malformed Content-Transfer-Encoding on inbound payload.",
@@ -415,7 +472,11 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	disposition := "processed"
 	humanText := fmt.Sprintf("AS2 message %s processed successfully.", msgID)
 
-	if !req.LoopbackMode && ((req.RequireEncrypted && !res.Encrypted) || (req.RequireSigned && !res.Signed)) {
+	if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !res.Signed {
+		disposition = "processed/Error: decryption-failed"
+		humanText = "AS2 payload decryption failed."
+		res.Error = "partner policy requires digital signature inside encrypted envelope"
+	} else if !req.LoopbackMode && ((req.RequireEncrypted && !res.Encrypted) || (req.RequireSigned && !res.Signed)) {
 		disposition = "processed/Error: insufficient-message-security"
 		humanText = "Inbound AS2 message failed partner encryption/signing security policy."
 		if !res.Encrypted && req.RequireEncrypted {
@@ -470,9 +531,6 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 func finishInboundFailure(res *InboundResult, req InboundRequest, disposition, wireText, internalErr, micAlg string) (*InboundResult, error) {
 	res.Disposition = disposition
 	res.Error = internalErr
-	if req.LoopbackMode && internalErr != "" {
-		wireText = internalErr
-	}
 	if res.MDNRequested || req.LoopbackMode {
 		mdnMsgID := NewMessageID("")
 		res.MDNMessageID = mdnMsgID
@@ -517,6 +575,8 @@ func pkcs7HeaderSMIMEType(ct string) (isPKCS7 bool, smimeType string) {
 		return false, ""
 	}
 	switch {
+	case strings.Contains(l, "authenveloped-data"):
+		return true, "authenveloped-data"
 	case strings.Contains(l, "enveloped-data"):
 		return true, "enveloped-data"
 	case strings.Contains(l, "compressed-data"):
@@ -532,20 +592,22 @@ func shouldAttemptDecrypt(ct string, raw []byte, cte string) bool {
 	ok, st := pkcs7HeaderSMIMEType(ct)
 	if ok {
 		switch st {
-		case "enveloped-data":
+		case "enveloped-data", "authenveloped-data":
 			return true
 		case "compressed-data", "signed-data":
 			return false
-		default:
+		case "":
 			// RFC 5751 §3.2.1: smime-type is optional; sniff outer CMS ContentInfo OID.
-			der := unwrapBinaryOrBase64(raw, cte)
+			der := peekUnwrappedPrefix(raw, cte)
 			if oid, hasOID := PeekCMSContentTypeOID(der); hasOID {
-				return oid.Equal(oidCMSEnvelopedData)
+				return oid.Equal(oidCMSEnvelopedData) || oid.Equal(oidCMSAuthEnvelopedData)
 			}
 			return true
+		default:
+			return false
 		}
 	}
-	return ct == "" && IsEnvelopedCMS(unwrapBinaryOrBase64(raw, cte))
+	return ct == "" && IsEnvelopedCMS(peekUnwrappedPrefix(raw, cte))
 }
 
 func shouldAttemptDecompress(ct string, raw []byte, cte string) bool {
@@ -554,16 +616,18 @@ func shouldAttemptDecompress(ct string, raw []byte, cte string) bool {
 		switch st {
 		case "compressed-data":
 			return true
-		case "enveloped-data", "signed-data":
+		case "enveloped-data", "authenveloped-data", "signed-data":
 			return false
+		case "":
+			return IsCompressedCMS(peekUnwrappedPrefix(raw, cte))
 		default:
-			return IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
+			return false
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "multipart/") {
 		return false
 	}
-	return isPKCS7CompressedHeader(ct) || IsCompressedCMS(unwrapBinaryOrBase64(raw, cte))
+	return isPKCS7CompressedHeader(ct) || IsCompressedCMS(peekUnwrappedPrefix(raw, cte))
 }
 
 func shouldTreatAsOpaqueSigned(ct string, raw []byte, cte string) bool {
@@ -572,17 +636,97 @@ func shouldTreatAsOpaqueSigned(ct string, raw []byte, cte string) bool {
 		switch st {
 		case "signed-data":
 			return true
-		case "enveloped-data", "compressed-data":
+		case "enveloped-data", "authenveloped-data", "compressed-data":
 			return false
+		case "":
+			return isSignedCMS(peekUnwrappedPrefix(raw, cte))
 		default:
-			return isSignedCMS(unwrapBinaryOrBase64(raw, cte))
+			return false
 		}
 	}
-	return ct == "" && isSignedCMS(unwrapBinaryOrBase64(raw, cte))
+	return ct == "" && isSignedCMS(peekUnwrappedPrefix(raw, cte))
 }
 
-func isBinaryPayload(ct string, body []byte) bool {
-	if isPKCS7CompressedHeader(ct) || IsCompressedCMS(body) {
+func peekUnwrappedPrefix(body []byte, cte string) []byte {
+	if len(body) == 0 {
+		return nil
+	}
+	if body[0] == 0x30 {
+		return body
+	}
+	isB64 := strings.EqualFold(strings.TrimSpace(cte), "base64")
+	if !isB64 {
+		first, ok := firstNonWSByte(body)
+		if !ok || first != 'M' {
+			return body
+		}
+	}
+	var prefixChars [96]byte
+	n := 0
+	for i := 0; i < len(body) && n < len(prefixChars); i++ {
+		c := body[i]
+		if c == '\r' || c == '\n' || c == ' ' || c == '\t' {
+			continue
+		}
+		prefixChars[n] = c
+		n++
+	}
+	if n < 4 {
+		return body
+	}
+	// Decode a multiple of 4 base64 characters if we truncated a larger input.
+	decLen := n
+	if decLen == len(prefixChars) {
+		decLen -= decLen % 4
+	}
+	if out, err := base64.StdEncoding.DecodeString(string(prefixChars[:decLen])); err == nil && len(out) > 0 {
+		return out
+	}
+	if out, err := base64.RawStdEncoding.DecodeString(string(prefixChars[:decLen])); err == nil && len(out) > 0 {
+		return out
+	}
+	return body
+}
+
+func looksLikeMIMEHeaderBlock(hdr []byte) bool {
+	if len(hdr) == 0 {
+		return false
+	}
+	s := strings.ReplaceAll(string(hdr), "\r\n", "\n")
+	sawHeader := false
+	hasKnownMIME := false
+	for _, line := range strings.Split(s, "\n") {
+		if line == "" {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if !sawHeader {
+				return false
+			}
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return false
+		}
+		name := line[:colon]
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c < 0x21 || c > 0x7e {
+				return false
+			}
+		}
+		sawHeader = true
+		switch strings.ToLower(name) {
+		case "content-type", "content-transfer-encoding", "content-disposition", "mime-version":
+			hasKnownMIME = true
+		}
+	}
+	return sawHeader && hasKnownMIME
+}
+
+func isBinaryPayload(ct, cte string, body []byte) bool {
+	if isPKCS7CompressedHeader(ct) || IsCompressedCMS(peekUnwrappedPrefix(body, cte)) {
 		return true
 	}
 	mt, _, err := mime.ParseMediaType(ct)
@@ -628,10 +772,10 @@ func unwrapBinaryOrBase64(raw []byte, cte string) []byte {
 	return raw
 }
 
-func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg string, errDisp string, errDetail string) {
+func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg string, hasMicAlg bool, errDisp string, errDetail string) {
 	micAlg = "sha-256"
 	if strings.TrimSpace(dno) == "" {
-		return false, micAlg, "", ""
+		return false, micAlg, false, "", ""
 	}
 	for _, seg := range strings.Split(dno, ";") {
 		seg = strings.TrimSpace(seg)
@@ -662,7 +806,7 @@ func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg str
 				signedReq = true
 			}
 			if crit == "required" && !hasPKCS7 {
-				return signedReq, micAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required signed-receipt-protocol unsupported: %q", rhs)
+				return signedReq, micAlg, hasMicAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required signed-receipt-protocol unsupported: %q", rhs)
 			}
 		case "signed-receipt-micalg":
 			found := ""
@@ -674,16 +818,17 @@ func parseDispositionNotificationOptions(dno string) (signedReq bool, micAlg str
 			}
 			if found != "" {
 				micAlg = found
-			} else if crit == "required" && len(vals) > 0 {
-				return signedReq, micAlg, "failed/Failure: unsupported-MIC-algorithms", fmt.Sprintf("required signed-receipt-micalg unsupported: %q", rhs)
+				hasMicAlg = true
+			} else if crit == "required" {
+				return signedReq, micAlg, false, "failed/Failure: unsupported-MIC-algorithms", fmt.Sprintf("required signed-receipt-micalg unsupported: %q", rhs)
 			}
 		default:
 			if crit == "required" {
-				return signedReq, micAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required DNO parameter %q unsupported", attr)
+				return signedReq, micAlg, hasMicAlg, "failed/Failure: unsupported-format", fmt.Sprintf("required DNO parameter %q unsupported", attr)
 			}
 		}
 	}
-	return signedReq, micAlg, "", ""
+	return signedReq, micAlg, hasMicAlg, "", ""
 }
 
 func parseDNOCriticalityAndValues(rhs string) (crit string, vals []string) {
@@ -703,7 +848,7 @@ func parseDNOCriticalityAndValues(rhs string) (crit string, vals []string) {
 }
 
 func parseMicAlgFromOptions(dno string) string {
-	_, micAlg, _, _ := parseDispositionNotificationOptions(dno)
+	_, micAlg, _, _, _ := parseDispositionNotificationOptions(dno)
 	return micAlg
 }
 

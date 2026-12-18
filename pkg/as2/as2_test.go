@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/dnoe/as2send/internal/certs"
-	"github.com/smallstep/pkcs7"
 )
 
 const sampleX12850 = "ISA*00*          *00*          *ZZ*ACMEPARTNER    *ZZ*AS2SENDDEMO    *261208*1200*U*00401*000000042*0*P*>~\r\n" +
@@ -514,10 +513,10 @@ func TestAS2DeepEdgeCoverage(t *testing.T) {
 		oid  asn1.ObjectIdentifier
 		want string
 	}{
-		{pkcs7.OIDEncryptionAlgorithmDESEDE3CBC, "3des-cbc"},
-		{pkcs7.OIDEncryptionAlgorithmDESCBC, "des-cbc"},
-		{pkcs7.OIDEncryptionAlgorithmAES256GCM, "aes256-gcm"},
-		{pkcs7.OIDEncryptionAlgorithmAES128GCM, "aes128-gcm"},
+		{oidEncryptionDESEDE3CBC, "3des-cbc"},
+		{oidEncryptionDESCBC, "des-cbc"},
+		{oidEncryptionAES256GCM, "aes256-gcm"},
+		{oidEncryptionAES128GCM, "aes128-gcm"},
 		{asn1.ObjectIdentifier{1, 2, 3, 4}, "1.2.3.4"},
 	} {
 		var env cmsEnvelopedPeek

@@ -6,10 +6,12 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/des"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	_ "crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/asn1"
@@ -21,8 +23,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/smallstep/pkcs7"
 )
 
 type CipherAlg string
@@ -31,13 +31,26 @@ const (
 	CipherAES256CBC CipherAlg = "aes256-cbc"
 	CipherAES128CBC CipherAlg = "aes128-cbc"
 	Cipher3DES      CipherAlg = "3des-cbc"
+	CipherAES256GCM CipherAlg = "aes256-gcm"
+	CipherAES128GCM CipherAlg = "aes128-gcm"
 )
 
 var (
 	ErrSignatureVerification = errors.New("as2: PKCS#7 signature verification failed")
 
-	oidCMSSignedData      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
-	oidCMSEnvelopedData   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 3}
+	oidCMSSignedData        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	oidCMSEnvelopedData     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 3}
+	oidCMSAuthEnvelopedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 23}
+
+	oidEncryptionAES256CBC  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
+	oidAES192CBC            = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
+	oidEncryptionAES128CBC  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 2}
+	oidEncryptionAES256GCM  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 46}
+	oidEncryptionAES192GCM  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 26}
+	oidEncryptionAES128GCM  = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 6}
+	oidEncryptionDESEDE3CBC = asn1.ObjectIdentifier{1, 2, 840, 113549, 3, 7}
+	oidEncryptionDESCBC     = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 7}
+
 	oidRSAEncryption      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
 	oidRSAESOAEP          = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 7}
 	oidMGF1               = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
@@ -52,11 +65,16 @@ var (
 	oidSigECDSAWithSHA256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
 	oidSigECDSAWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
 	oidSigECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
-	oidDigestSHA224       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 4}
-	oidAES192CBC          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
-	oidAttrContentType    = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
-	oidAttrMessageDigest  = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
-	oidAttrSigningTime    = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}
+
+	oidDigestSHA1   = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 26}
+	oidDigestSHA224 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 4}
+	oidDigestSHA256 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidDigestSHA384 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
+	oidDigestSHA512 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
+
+	oidAttrContentType   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
+	oidAttrMessageDigest = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
+	oidAttrSigningTime   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}
 )
 
 type VerifyResult struct {
@@ -77,12 +95,17 @@ func ParseCipherAlg(s string) (CipherAlg, error) {
 		return CipherAES128CBC, nil
 	case "3des", "3des-cbc", "des-ede3-cbc", "des3":
 		return Cipher3DES, nil
+	case "aes256-gcm", "aes-256-gcm":
+		return CipherAES256GCM, nil
+	case "aes128-gcm", "aes-128-gcm":
+		return CipherAES128GCM, nil
 	default:
 		return "", fmt.Errorf("unsupported cipher algorithm %q", s)
 	}
 }
 
-// EncryptCMS encrypts plaintext into a PKCS#7 EnvelopedData DER blob for recipientCert.
+// EncryptCMS encrypts plaintext into a PKCS#7 EnvelopedData (or RFC 5083 AuthEnvelopedData for AES-GCM)
+// DER blob for recipientCert.
 func EncryptCMS(plaintext []byte, recipientCert *x509.Certificate, alg CipherAlg) ([]byte, error) {
 	if recipientCert == nil {
 		return nil, errors.New("recipient certificate is nil")
@@ -90,6 +113,9 @@ func EncryptCMS(plaintext []byte, recipientCert *x509.Certificate, alg CipherAlg
 	parsedAlg, err := ParseCipherAlg(string(alg))
 	if err != nil {
 		return nil, err
+	}
+	if parsedAlg == CipherAES256GCM || parsedAlg == CipherAES128GCM {
+		return encryptAuthEnvelopedGCM(plaintext, recipientCert, parsedAlg)
 	}
 	return encryptCBCCMS(plaintext, recipientCert, parsedAlg)
 }
@@ -129,13 +155,13 @@ func encryptCBCCMS(plaintext []byte, recipientCert *x509.Certificate, alg Cipher
 	switch alg {
 	case CipherAES256CBC:
 		keyLen = 32
-		algOID = pkcs7.OIDEncryptionAlgorithmAES256CBC
+		algOID = oidEncryptionAES256CBC
 	case CipherAES128CBC:
 		keyLen = 16
-		algOID = pkcs7.OIDEncryptionAlgorithmAES128CBC
+		algOID = oidEncryptionAES128CBC
 	case Cipher3DES:
 		keyLen = 24
-		algOID = pkcs7.OIDEncryptionAlgorithmDESEDE3CBC
+		algOID = oidEncryptionDESEDE3CBC
 	default:
 		return nil, fmt.Errorf("unsupported cipher algorithm %q", alg)
 	}
@@ -226,6 +252,112 @@ func encryptCBCCMS(plaintext []byte, recipientCert *x509.Certificate, alg Cipher
 	return asn1.Marshal(ci)
 }
 
+func encryptAuthEnvelopedGCM(plaintext []byte, recipientCert *x509.Certificate, alg CipherAlg) ([]byte, error) {
+	rsaPub, ok := recipientCert.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("%s encryption requires RSA recipient certificate", alg)
+	}
+
+	var keyLen int
+	var algOID asn1.ObjectIdentifier
+	switch alg {
+	case CipherAES256GCM:
+		keyLen = 32
+		algOID = oidEncryptionAES256GCM
+	case CipherAES128GCM:
+		keyLen = 16
+		algOID = oidEncryptionAES128GCM
+	default:
+		return nil, fmt.Errorf("unsupported GCM cipher algorithm %q", alg)
+	}
+
+	cek := make([]byte, keyLen)
+	defer clear(cek)
+	if _, err := io.ReadFull(rand.Reader, cek); err != nil {
+		return nil, err
+	}
+	blk, err := aes.NewCipher(cek)
+	if err != nil {
+		return nil, err
+	}
+	const gcmTagLen = 16
+	gcm, err := cipher.NewGCMWithTagSize(blk, gcmTagLen)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+
+	sealed := gcm.Seal(nil, nonce, plaintext, nil)
+	ctOnly := sealed[:len(sealed)-gcmTagLen]
+	tagOnly := sealed[len(sealed)-gcmTagLen:]
+
+	encKey, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, cek)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt CEK with RSA: %w", err)
+	}
+	gcmParamDER, err := asn1.Marshal(cmsGCMParameters{
+		Nonce:  nonce,
+		ICVLen: gcmTagLen,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ktDER, err := asn1.Marshal(cmsKeyTransRecipientInfoFull{
+		Version: 0,
+		RID: func() asn1.RawValue {
+			b, _ := asn1.Marshal(cmsIssuerAndSerial{
+				Issuer:       asn1.RawValue{FullBytes: recipientCert.RawIssuer},
+				SerialNumber: recipientCert.SerialNumber,
+			})
+			return asn1.RawValue{FullBytes: b}
+		}(),
+		KeyEncryptionAlgorithm: cmsAlgorithmIdentifier{
+			Algorithm:  oidRSAEncryption,
+			Parameters: asn1.NullRawValue,
+		},
+		EncryptedKey: encKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	authEnv := cmsAuthEnvelopedData{
+		Version:        0,
+		RecipientInfos: []asn1.RawValue{{FullBytes: ktDER}},
+		AuthEncryptedContentInfo: cmsEncryptedContentInfo{
+			ContentType: OIDCMSData,
+			ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{
+				Algorithm:  algOID,
+				Parameters: asn1.RawValue{FullBytes: gcmParamDER},
+			},
+			EncryptedContent: asn1.RawValue{
+				Class:      asn1.ClassContextSpecific,
+				Tag:        0,
+				IsCompound: false,
+				Bytes:      ctOnly,
+			},
+		},
+		MAC: tagOnly,
+	}
+	authEnvDER, err := asn1.Marshal(authEnv)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s authEnvelopedData: %w", alg, err)
+	}
+	ci := cmsContentInfo{
+		ContentType: oidCMSAuthEnvelopedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      authEnvDER,
+		},
+	}
+	return asn1.Marshal(ci)
+}
+
 type cmsEnvelopedPeek struct {
 	ContentType asn1.ObjectIdentifier
 	Content     struct {
@@ -240,10 +372,10 @@ type cmsEnvelopedPeek struct {
 	} `asn1:"explicit,tag:0"`
 }
 
-// IsEnvelopedCMS returns true if der looks like a PKCS#7 EnvelopedData ContentInfo.
+// IsEnvelopedCMS returns true if der looks like a PKCS#7 EnvelopedData or RFC 5083 AuthEnvelopedData ContentInfo.
 func IsEnvelopedCMS(der []byte) bool {
 	rawOID, ok := peekCMSContentTypeRawOID(der)
-	return ok && bytes.Equal(rawOID, rawOIDCMSEnvelopedData)
+	return ok && (bytes.Equal(rawOID, rawOIDCMSEnvelopedData) || bytes.Equal(rawOID, rawOIDCMSAuthEnvelopedData))
 }
 
 func isSignedCMS(der []byte) bool {
@@ -265,6 +397,8 @@ func cipherNameFromRawOID(rawOID []byte) (string, bool) {
 		return "des-cbc", true
 	case bytes.Equal(rawOID, rawOIDAES256GCM):
 		return "aes256-gcm", true
+	case bytes.Equal(rawOID, rawOIDAES192GCM):
+		return "aes192-gcm", true
 	case bytes.Equal(rawOID, rawOIDAES128GCM):
 		return "aes128-gcm", true
 	default:
@@ -274,19 +408,21 @@ func cipherNameFromRawOID(rawOID []byte) (string, bool) {
 
 func cipherNameFromOID(oid asn1.ObjectIdentifier) string {
 	switch {
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmAES256CBC):
+	case oid.Equal(oidEncryptionAES256CBC):
 		return "aes256-cbc"
 	case oid.Equal(oidAES192CBC):
 		return "aes192-cbc"
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmAES128CBC):
+	case oid.Equal(oidEncryptionAES128CBC):
 		return "aes128-cbc"
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmDESEDE3CBC):
+	case oid.Equal(oidEncryptionDESEDE3CBC):
 		return "3des-cbc"
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmDESCBC):
+	case oid.Equal(oidEncryptionDESCBC):
 		return "des-cbc"
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmAES256GCM):
+	case oid.Equal(oidEncryptionAES256GCM):
 		return "aes256-gcm"
-	case oid.Equal(pkcs7.OIDEncryptionAlgorithmAES128GCM):
+	case oid.Equal(oidEncryptionAES192GCM):
+		return "aes192-gcm"
+	case oid.Equal(oidEncryptionAES128GCM):
 		return "aes128-gcm"
 	default:
 		return oid.String()
@@ -481,7 +617,39 @@ type cmsGCMParameters struct {
 	ICVLen int `asn1:"optional,default:12"`
 }
 
-// DecryptCMS decrypts a PKCS#7/CMS EnvelopedData DER/BER payload with the station's cert and key.
+type cmsAuthEnvelopedData struct {
+	Version                  int
+	OriginatorInfo           asn1.RawValue   `asn1:"optional,tag:0"`
+	RecipientInfos           []asn1.RawValue `asn1:"set"`
+	AuthEncryptedContentInfo cmsEncryptedContentInfo
+	AuthAttrs                asn1.RawValue `asn1:"optional,tag:1"`
+	MAC                      []byte
+	UnauthAttrs              asn1.RawValue `asn1:"optional,tag:2"`
+}
+
+func expectedKeyLenForCipherOID(oid asn1.ObjectIdentifier) (int, error) {
+	switch {
+	case oid.Equal(oidEncryptionDESCBC):
+		return 8, nil
+	case oid.Equal(oidEncryptionDESEDE3CBC):
+		return 24, nil
+	case oid.Equal(oidEncryptionAES128CBC), oid.Equal(oidEncryptionAES128GCM):
+		return 16, nil
+	case oid.Equal(oidAES192CBC), oid.Equal(oidEncryptionAES192GCM):
+		return 24, nil
+	case oid.Equal(oidEncryptionAES256CBC), oid.Equal(oidEncryptionAES256GCM):
+		return 32, nil
+	default:
+		return 0, fmt.Errorf("unsupported content encryption algorithm %v", oid)
+	}
+}
+
+func isGCMCipherOID(oid asn1.ObjectIdentifier) bool {
+	return oid.Equal(oidEncryptionAES128GCM) || oid.Equal(oidEncryptionAES192GCM) || oid.Equal(oidEncryptionAES256GCM)
+}
+
+// DecryptCMS decrypts a PKCS#7/CMS EnvelopedData or RFC 5083 AuthEnvelopedData DER/BER payload
+// with the station's cert and key.
 func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) ([]byte, string, error) {
 	if cert == nil || privKey == nil {
 		return nil, "", errors.New("station certificate/key missing for decryption")
@@ -499,42 +667,91 @@ func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) (
 	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return nil, "", fmt.Errorf("parse pkcs7 envelopedData: %w", err)
 	}
-	if !ci.ContentType.Equal(oidCMSEnvelopedData) {
+
+	switch {
+	case ci.ContentType.Equal(oidCMSEnvelopedData):
+		var env cmsEnvelopedDataFull
+		if _, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
+			return nil, "", fmt.Errorf("parse envelopedData: %w", err)
+		}
+		cipherOID := env.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
+		cipherName := cipherNameFromOID(cipherOID)
+		expectedKeyLen, err := expectedKeyLenForCipherOID(cipherOID)
+		if err != nil {
+			return nil, cipherName, err
+		}
+		recp, found := selectKeyTransRecipient(env.RecipientInfos, cert)
+		if !found {
+			return nil, cipherName, errors.New("no enveloped recipient for provided certificate")
+		}
+		decOpts, err := decryptOptsForKeyAlg(recp.KeyEncryptionAlgorithm, expectedKeyLen)
+		if err != nil {
+			return nil, cipherName, err
+		}
+		cek, err := decrypter.Decrypt(rand.Reader, recp.EncryptedKey, decOpts)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
+		}
+		defer clear(cek)
+
+		ciphertext, err := extractEncryptedContentBytes(env.EncryptedContentInfo.EncryptedContent)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
+		}
+		plain, err := decryptCMSSymmetric(cipherOID, expectedKeyLen, env.EncryptedContentInfo.ContentEncryptionAlgorithm.Parameters, cek, ciphertext, nil, nil)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
+		}
+		return plain, cipherName, nil
+
+	case ci.ContentType.Equal(oidCMSAuthEnvelopedData):
+		var env cmsAuthEnvelopedData
+		if _, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
+			return nil, "", fmt.Errorf("parse authEnvelopedData: %w", err)
+		}
+		cipherOID := env.AuthEncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
+		cipherName := cipherNameFromOID(cipherOID)
+		if !isGCMCipherOID(cipherOID) {
+			return nil, cipherName, fmt.Errorf("unsupported authEnvelopedData content encryption algorithm %v", cipherOID)
+		}
+		expectedKeyLen, err := expectedKeyLenForCipherOID(cipherOID)
+		if err != nil {
+			return nil, cipherName, err
+		}
+		recp, found := selectKeyTransRecipient(env.RecipientInfos, cert)
+		if !found {
+			return nil, cipherName, errors.New("no authEnveloped recipient for provided certificate")
+		}
+		decOpts, err := decryptOptsForKeyAlg(recp.KeyEncryptionAlgorithm, expectedKeyLen)
+		if err != nil {
+			return nil, cipherName, err
+		}
+		cek, err := decrypter.Decrypt(rand.Reader, recp.EncryptedKey, decOpts)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt cms (%s): %w", cipherName, err)
+		}
+		defer clear(cek)
+
+		ciphertext, err := extractEncryptedContentBytes(env.AuthEncryptedContentInfo.EncryptedContent)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt cms (%s): %w", cipherName, err)
+		}
+		var aad []byte
+		if len(env.AuthAttrs.FullBytes) > 0 {
+			aad = wrapTagSet(env.AuthAttrs.Bytes)
+		}
+		if len(env.MAC) == 0 {
+			return nil, cipherName, errors.New("missing AuthEnvelopedData MAC")
+		}
+		plain, err := decryptCMSSymmetric(cipherOID, expectedKeyLen, env.AuthEncryptedContentInfo.ContentEncryptionAlgorithm.Parameters, cek, ciphertext, env.MAC, aad)
+		if err != nil {
+			return nil, cipherName, fmt.Errorf("decrypt cms (%s): %w", cipherName, err)
+		}
+		return plain, cipherName, nil
+
+	default:
 		return nil, "", fmt.Errorf("parse pkcs7 envelopedData: unexpected ContentType %v", ci.ContentType)
 	}
-
-	var env cmsEnvelopedDataFull
-	if _, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
-		return nil, "", fmt.Errorf("parse envelopedData: %w", err)
-	}
-
-	cipherOID := env.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
-	cipherName := cipherNameFromOID(cipherOID)
-
-	recp, found := selectKeyTransRecipient(env.RecipientInfos, cert)
-	if !found {
-		return nil, cipherName, errors.New("no enveloped recipient for provided certificate")
-	}
-
-	decOpts, err := decryptOptsForKeyAlg(recp.KeyEncryptionAlgorithm)
-	if err != nil {
-		return nil, cipherName, err
-	}
-	cek, err := decrypter.Decrypt(rand.Reader, recp.EncryptedKey, decOpts)
-	if err != nil {
-		return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
-	}
-
-	ciphertext, err := extractEncryptedContentBytes(env.EncryptedContentInfo.EncryptedContent)
-	if err != nil {
-		return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
-	}
-
-	plain, err := decryptCMSSymmetric(cipherOID, env.EncryptedContentInfo.ContentEncryptionAlgorithm.Parameters, cek, ciphertext)
-	if err != nil {
-		return nil, cipherName, fmt.Errorf("decrypt pkcs7 (%s): %w", cipherName, err)
-	}
-	return plain, cipherName, nil
 }
 
 func selectKeyTransRecipient(rawRecipients []asn1.RawValue, cert *x509.Certificate) (cmsKeyTransRecipientInfoFull, bool) {
@@ -624,10 +841,10 @@ func flattenConstructedOctetBytes(rem []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func decryptOptsForKeyAlg(alg cmsAlgorithmIdentifier) (crypto.DecrypterOpts, error) {
+func decryptOptsForKeyAlg(alg cmsAlgorithmIdentifier, expectedKeyLen int) (crypto.DecrypterOpts, error) {
 	switch {
 	case alg.Algorithm.Equal(oidRSAEncryption):
-		return &rsa.PKCS1v15DecryptOptions{}, nil
+		return &rsa.PKCS1v15DecryptOptions{SessionKeyLen: expectedKeyLen}, nil
 	case alg.Algorithm.Equal(oidRSAESOAEP):
 		hashFunc := crypto.SHA1
 		mgfHash := crypto.SHA1
@@ -686,15 +903,15 @@ func decryptOptsForKeyAlg(alg cmsAlgorithmIdentifier) (crypto.DecrypterOpts, err
 
 func cryptoHashFromOID(oid asn1.ObjectIdentifier) (crypto.Hash, bool) {
 	switch {
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA1):
+	case oid.Equal(oidDigestSHA1):
 		return crypto.SHA1, true
 	case oid.Equal(oidDigestSHA224):
 		return crypto.SHA224, true
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA256):
+	case oid.Equal(oidDigestSHA256):
 		return crypto.SHA256, true
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA384):
+	case oid.Equal(oidDigestSHA384):
 		return crypto.SHA384, true
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA512):
+	case oid.Equal(oidDigestSHA512):
 		return crypto.SHA512, true
 	default:
 		return 0, false
@@ -711,22 +928,26 @@ func extractEncryptedContentBytes(eci asn1.RawValue) ([]byte, error) {
 	return flattenConstructedOctetBytes(eci.Bytes)
 }
 
-func decryptCMSSymmetric(alg asn1.ObjectIdentifier, params asn1.RawValue, key, ciphertext []byte) ([]byte, error) {
+func decryptCMSSymmetric(alg asn1.ObjectIdentifier, expectedKeyLen int, params asn1.RawValue, key, ciphertext, mac, aad []byte) ([]byte, error) {
+	if len(key) != expectedKeyLen {
+		return nil, fmt.Errorf("invalid CEK length %d for %s (want %d)", len(key), cipherNameFromOID(alg), expectedKeyLen)
+	}
 	var block cipher.Block
 	var err error
 	isGCM := false
 
 	switch {
-	case alg.Equal(pkcs7.OIDEncryptionAlgorithmDESCBC):
+	case alg.Equal(oidEncryptionDESCBC):
 		block, err = des.NewCipher(key)
-	case alg.Equal(pkcs7.OIDEncryptionAlgorithmDESEDE3CBC):
+	case alg.Equal(oidEncryptionDESEDE3CBC):
 		block, err = des.NewTripleDESCipher(key)
-	case alg.Equal(pkcs7.OIDEncryptionAlgorithmAES128CBC),
+	case alg.Equal(oidEncryptionAES128CBC),
 		alg.Equal(oidAES192CBC),
-		alg.Equal(pkcs7.OIDEncryptionAlgorithmAES256CBC):
+		alg.Equal(oidEncryptionAES256CBC):
 		block, err = aes.NewCipher(key)
-	case alg.Equal(pkcs7.OIDEncryptionAlgorithmAES128GCM),
-		alg.Equal(pkcs7.OIDEncryptionAlgorithmAES256GCM):
+	case alg.Equal(oidEncryptionAES128GCM),
+		alg.Equal(oidEncryptionAES192GCM),
+		alg.Equal(oidEncryptionAES256GCM):
 		block, err = aes.NewCipher(key)
 		isGCM = true
 	default:
@@ -738,8 +959,8 @@ func decryptCMSSymmetric(alg asn1.ObjectIdentifier, params asn1.RawValue, key, c
 
 	if isGCM {
 		var gcmParams cmsGCMParameters
-		if _, err := asn1.Unmarshal(params.FullBytes, &gcmParams); err != nil {
-			return nil, fmt.Errorf("invalid AES-GCM parameters: %w", err)
+		if rest, err := asn1.Unmarshal(params.FullBytes, &gcmParams); err != nil || len(rest) != 0 {
+			return nil, fmt.Errorf("invalid AES-GCM parameters")
 		}
 		tagLen := gcmParams.ICVLen
 		if tagLen == 0 {
@@ -752,7 +973,16 @@ func decryptCMSSymmetric(alg asn1.ObjectIdentifier, params asn1.RawValue, key, c
 		if len(gcmParams.Nonce) != gcm.NonceSize() {
 			return nil, errors.New("invalid AES-GCM nonce length")
 		}
-		return gcm.Open(nil, gcmParams.Nonce, ciphertext, nil)
+		ctWithTag := ciphertext
+		if len(mac) > 0 {
+			if len(mac) != tagLen {
+				return nil, fmt.Errorf("invalid AuthEnvelopedData MAC length %d (want %d)", len(mac), tagLen)
+			}
+			ctWithTag = make([]byte, len(ciphertext)+len(mac))
+			copy(ctWithTag, ciphertext)
+			copy(ctWithTag[len(ciphertext):], mac)
+		}
+		return gcm.Open(nil, gcmParams.Nonce, ctWithTag, aad)
 	}
 
 	var iv []byte
@@ -794,49 +1024,240 @@ func pkcs7Unpad(data []byte, blockLen int) ([]byte, error) {
 	return data[:start], nil
 }
 
-// SignDetachedCMS creates a detached PKCS#7 SignedData DER signature over exact raw Part 1 bytes.
+// SignDetachedCMS creates a detached PKCS#7 SignedData DER signature over exact raw Part 1 bytes
+// without copying or marshaling Part 1 into an ASN.1 wrapper.
 func SignDetachedCMS(part1Raw []byte, cert *x509.Certificate, privKey crypto.PrivateKey, hashAlg string) ([]byte, error) {
+	return signCMS(part1Raw, cert, privKey, hashAlg, true)
+}
+
+// SignOpaqueCMS creates an encapsulated (opaque) PKCS#7 SignedData DER container over content.
+func SignOpaqueCMS(content []byte, cert *x509.Certificate, privKey crypto.PrivateKey, hashAlg string) ([]byte, error) {
+	return signCMS(content, cert, privKey, hashAlg, false)
+}
+
+func signCMS(content []byte, cert *x509.Certificate, privKey crypto.PrivateKey, hashAlg string, detached bool, extraAttrs ...cmsAttribute) ([]byte, error) {
 	if cert == nil || privKey == nil {
 		return nil, errors.New("signing certificate/key missing")
+	}
+	signer, ok := privKey.(crypto.Signer)
+	if !ok {
+		return nil, errors.New("signing private key does not implement crypto.Signer")
 	}
 	canonHash, err := NormalizeMICAlg(hashAlg)
 	if err != nil {
 		return nil, err
 	}
-	sd, err := pkcs7.NewSignedData(part1Raw)
-	if err != nil {
-		return nil, fmt.Errorf("new signedData: %w", err)
-	}
+
+	var digestOID asn1.ObjectIdentifier
+	var hashFunc crypto.Hash
 	switch canonHash {
 	case "sha-256":
-		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
+		digestOID, hashFunc = oidDigestSHA256, crypto.SHA256
 	case "sha-384":
-		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA384)
+		digestOID, hashFunc = oidDigestSHA384, crypto.SHA384
 	case "sha-512":
-		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA512)
+		digestOID, hashFunc = oidDigestSHA512, crypto.SHA512
 	case "sha-1":
-		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA1)
+		digestOID, hashFunc = oidDigestSHA1, crypto.SHA1
+	default:
+		return nil, fmt.Errorf("unsupported hash algorithm %q", hashAlg)
 	}
-	if err := sd.AddSigner(cert, privKey, pkcs7.SignerInfoConfig{}); err != nil {
-		return nil, fmt.Errorf("add signer: %w", err)
+
+	var sigAlgOID asn1.ObjectIdentifier
+	switch cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		switch hashFunc {
+		case crypto.SHA1:
+			sigAlgOID = oidSigSHA1WithRSA
+		case crypto.SHA256:
+			sigAlgOID = oidSigSHA256WithRSA
+		case crypto.SHA384:
+			sigAlgOID = oidSigSHA384WithRSA
+		case crypto.SHA512:
+			sigAlgOID = oidSigSHA512WithRSA
+		}
+	case *ecdsa.PublicKey:
+		switch hashFunc {
+		case crypto.SHA1:
+			sigAlgOID = oidSigECDSAWithSHA1
+		case crypto.SHA256:
+			sigAlgOID = oidSigECDSAWithSHA256
+		case crypto.SHA384:
+			sigAlgOID = oidSigECDSAWithSHA384
+		case crypto.SHA512:
+			sigAlgOID = oidSigECDSAWithSHA512
+		}
+	default:
+		return nil, fmt.Errorf("unsupported signing public key type %T", cert.PublicKey)
 	}
-	sd.Detach()
-	return sd.Finish()
+
+	// Hash content directly in-place without allocating a full-payload ASN.1 wrapper.
+	h := hashFunc.New()
+	_, _ = h.Write(content)
+	contentDigest := h.Sum(nil)
+
+	ctDER, err := asn1.Marshal(OIDCMSData)
+	if err != nil {
+		return nil, err
+	}
+	mdDER, err := asn1.Marshal(contentDigest)
+	if err != nil {
+		return nil, err
+	}
+
+	hasCustomSigningTime := false
+	for _, ea := range extraAttrs {
+		if ea.Type.Equal(oidAttrSigningTime) {
+			hasCustomSigningTime = true
+			break
+		}
+	}
+
+	attrs := make([]cmsAttribute, 0, 3+len(extraAttrs))
+	attrs = append(attrs,
+		cmsAttribute{
+			Type:   oidAttrContentType,
+			Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ctDER},
+		},
+		cmsAttribute{
+			Type:   oidAttrMessageDigest,
+			Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdDER},
+		},
+	)
+	if !hasCustomSigningTime {
+		stDER, stErr := asn1.Marshal(time.Now().UTC().Truncate(time.Second))
+		if stErr != nil {
+			return nil, stErr
+		}
+		attrs = append(attrs, cmsAttribute{
+			Type:   oidAttrSigningTime,
+			Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stDER},
+		})
+	}
+	for _, ea := range extraAttrs {
+		if ea.Values.Class == 0 && ea.Values.Tag == 0 && !ea.Values.IsCompound && len(ea.Values.FullBytes) == 0 {
+			ea.Values = asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ea.Values.Bytes}
+		}
+		attrs = append(attrs, ea)
+	}
+
+	// DER SET OF ordering per X.690 §11.6.
+	encodedAttrs := make([][]byte, 0, len(attrs))
+	for _, a := range attrs {
+		der, err := asn1.Marshal(a)
+		if err != nil {
+			return nil, fmt.Errorf("marshal signed attribute %v: %w", a.Type, err)
+		}
+		encodedAttrs = append(encodedAttrs, der)
+	}
+	sort.Slice(encodedAttrs, func(i, j int) bool {
+		return bytes.Compare(encodedAttrs[i], encodedAttrs[j]) < 0
+	})
+	var sortedInner bytes.Buffer
+	for _, b := range encodedAttrs {
+		sortedInner.Write(b)
+	}
+	attrBytes := sortedInner.Bytes()
+
+	ah := hashFunc.New()
+	_, _ = ah.Write(wrapTagSet(attrBytes))
+	attrDigest := ah.Sum(nil)
+
+	sig, err := signer.Sign(rand.Reader, attrDigest, hashFunc)
+	if err != nil {
+		return nil, fmt.Errorf("sign CMS attributes: %w", err)
+	}
+
+	sidDER, err := asn1.Marshal(cmsIssuerAndSerial{
+		Issuer:       asn1.RawValue{FullBytes: cert.RawIssuer},
+		SerialNumber: cert.SerialNumber,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	encap := cmsEncapsulatedContentInfo{
+		EContentType: OIDCMSData,
+	}
+	if !detached {
+		octetDER, oErr := asn1.Marshal(content)
+		if oErr != nil {
+			return nil, oErr
+		}
+		encap.EContent = asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      octetDER,
+		}
+	}
+
+	sd := cmsSignedData{
+		Version: 1,
+		DigestAlgorithms: []cmsAlgorithmIdentifier{
+			{Algorithm: digestOID, Parameters: asn1.NullRawValue},
+		},
+		EncapContentInfo: encap,
+		Certificates: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      cert.Raw,
+		},
+		SignerInfos: []cmsSignerInfo{
+			{
+				Version:         1,
+				SID:             asn1.RawValue{FullBytes: sidDER},
+				DigestAlgorithm: cmsAlgorithmIdentifier{Algorithm: digestOID, Parameters: asn1.NullRawValue},
+				SignedAttrs: asn1.RawValue{
+					Class:      asn1.ClassContextSpecific,
+					Tag:        0,
+					IsCompound: true,
+					Bytes:      attrBytes,
+				},
+				SignatureAlgorithm: cmsAlgorithmIdentifier{Algorithm: sigAlgOID, Parameters: asn1.NullRawValue},
+				Signature:          sig,
+			},
+		},
+	}
+	sdDER, err := asn1.Marshal(sd)
+	if err != nil {
+		return nil, fmt.Errorf("marshal signedData: %w", err)
+	}
+	ci := cmsContentInfo{
+		ContentType: oidCMSSignedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      sdDER,
+		},
+	}
+	return asn1.Marshal(ci)
 }
 
 func digestAlgFromOID(oid asn1.ObjectIdentifier) string {
 	switch {
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA256):
+	case oid.Equal(oidDigestSHA256):
 		return "sha-256"
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA384):
+	case oid.Equal(oidDigestSHA384):
 		return "sha-384"
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA512):
+	case oid.Equal(oidDigestSHA512):
 		return "sha-512"
-	case oid.Equal(pkcs7.OIDDigestAlgorithmSHA1):
+	case oid.Equal(oidDigestSHA1):
 		return "sha-1"
 	default:
 		return ""
 	}
+}
+
+func hasAlgorithmOID(algs []cmsAlgorithmIdentifier, target asn1.ObjectIdentifier) bool {
+	for _, a := range algs {
+		if a.Algorithm.Equal(target) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsCert(certs []*x509.Certificate, target *x509.Certificate) bool {
@@ -870,6 +1291,13 @@ type cmsSignerInfo struct {
 type cmsAttribute struct {
 	Type   asn1.ObjectIdentifier
 	Values asn1.RawValue `asn1:"set"`
+}
+
+type cmsRSAPSSParams struct {
+	HashAlgorithm    cmsAlgorithmIdentifier `asn1:"optional,explicit,tag:0"`
+	MaskGenAlgorithm cmsAlgorithmIdentifier `asn1:"optional,explicit,tag:1"`
+	SaltLength       asn1.RawValue          `asn1:"optional,explicit,tag:2"`
+	TrailerField     asn1.RawValue          `asn1:"optional,explicit,tag:3"`
 }
 
 // VerifyDetachedCMS verifies a detached PKCS#7 signature against exact Part 1 bytes.
@@ -1021,9 +1449,8 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 	sum := sha256.Sum256(ee.Raw)
 	res.SignerFingerprint = hex.EncodeToString(sum[:])
 
-	sigAlg, err := x509SigAlgFromCMS(si.SignatureAlgorithm.Algorithm, si.DigestAlgorithm.Algorithm)
-	if err != nil {
-		res.Error = fmt.Sprintf("detached signature mismatch: %v", err)
+	if !hasAlgorithmOID(sd.DigestAlgorithms, si.DigestAlgorithm.Algorithm) {
+		res.Error = fmt.Sprintf("detached signature mismatch: signer digest OID %v absent from SignedData.digestAlgorithms", si.DigestAlgorithm.Algorithm)
 		return res
 	}
 
@@ -1033,9 +1460,9 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 			return res
 		}
 		rawSet := wrapTagSet(si.SignedAttrs.Bytes)
-		if sigErr := ee.CheckSignature(sigAlg, rawSet, si.Signature); sigErr != nil {
+		if sigErr := verifyCMSSignature(ee, si.SignatureAlgorithm, si.DigestAlgorithm.Algorithm, rawSet, si.Signature); sigErr != nil {
 			if sortedSet, ok := sortSignedAttrsSET(si.SignedAttrs.Bytes); ok && !bytes.Equal(sortedSet, rawSet) {
-				sigErr = ee.CheckSignature(sigAlg, sortedSet, si.Signature)
+				sigErr = verifyCMSSignature(ee, si.SignatureAlgorithm, si.DigestAlgorithm.Algorithm, sortedSet, si.Signature)
 			}
 			if sigErr != nil {
 				res.Error = fmt.Sprintf("detached signature mismatch: %v", sigErr)
@@ -1043,7 +1470,12 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 			}
 		}
 	} else {
-		if sigErr := ee.CheckSignature(sigAlg, content, si.Signature); sigErr != nil {
+		// RFC 5652 §5.3: signedAttrs may only be omitted when encapsulated contentType is id-data.
+		if !sd.EncapContentInfo.EContentType.Equal(OIDCMSData) {
+			res.Error = fmt.Sprintf("detached signature mismatch: signedAttrs required for contentType %v", sd.EncapContentInfo.EContentType)
+			return res
+		}
+		if sigErr := verifyCMSSignature(ee, si.SignatureAlgorithm, si.DigestAlgorithm.Algorithm, content, si.Signature); sigErr != nil {
 			res.Error = fmt.Sprintf("detached signature mismatch: %v", sigErr)
 			return res
 		}
@@ -1115,10 +1547,97 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 	return res
 }
 
+func verifyCMSSignature(ee *x509.Certificate, sigAlgID cmsAlgorithmIdentifier, digestOID asn1.ObjectIdentifier, signedBytes, signature []byte) error {
+	if sigAlgID.Algorithm.Equal(oidRSAPSS) {
+		return verifyRSAPSSSignature(ee, sigAlgID.Parameters, digestOID, signedBytes, signature)
+	}
+	sigAlg, err := x509SigAlgFromCMS(sigAlgID.Algorithm, digestOID)
+	if err != nil {
+		return err
+	}
+	return ee.CheckSignature(sigAlg, signedBytes, signature)
+}
+
+func verifyRSAPSSSignature(ee *x509.Certificate, paramsRaw asn1.RawValue, digestOID asn1.ObjectIdentifier, signedBytes, signature []byte) error {
+	rsaPub, ok := ee.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return fmt.Errorf("id-RSASSA-PSS requires RSA public key, got %T", ee.PublicKey)
+	}
+	pssHashOID := oidDigestSHA1
+	mgfHashOID := oidDigestSHA1
+	saltLen := 20
+	trailerField := 1
+
+	fb := paramsRaw.FullBytes
+	if len(fb) > 0 && !bytes.Equal(fb, asn1.NullBytes) {
+		var params cmsRSAPSSParams
+		rest, err := asn1.Unmarshal(fb, &params)
+		if err != nil || len(rest) != 0 {
+			return errors.New("invalid RSASSA-PSS parameters")
+		}
+		if len(params.HashAlgorithm.Algorithm) > 0 {
+			pssHashOID = params.HashAlgorithm.Algorithm
+		}
+		if len(params.MaskGenAlgorithm.Algorithm) > 0 {
+			if !params.MaskGenAlgorithm.Algorithm.Equal(oidMGF1) {
+				return fmt.Errorf("unsupported RSASSA-PSS MGF OID %v", params.MaskGenAlgorithm.Algorithm)
+			}
+			if len(params.MaskGenAlgorithm.Parameters.FullBytes) > 0 && !bytes.Equal(params.MaskGenAlgorithm.Parameters.FullBytes, asn1.NullBytes) {
+				var mgfDigest cmsAlgorithmIdentifier
+				mRest, mErr := asn1.Unmarshal(params.MaskGenAlgorithm.Parameters.FullBytes, &mgfDigest)
+				if mErr != nil || len(mRest) != 0 {
+					return errors.New("invalid RSASSA-PSS MGF1 parameters")
+				}
+				mgfHashOID = mgfDigest.Algorithm
+			}
+		}
+		if len(params.SaltLength.FullBytes) > 0 {
+			var sl int
+			sRest, sErr := asn1.Unmarshal(params.SaltLength.Bytes, &sl)
+			if sErr != nil || len(sRest) != 0 {
+				return errors.New("invalid RSASSA-PSS saltLength")
+			}
+			saltLen = sl
+		}
+		if len(params.TrailerField.FullBytes) > 0 {
+			var tf int
+			tRest, tErr := asn1.Unmarshal(params.TrailerField.Bytes, &tf)
+			if tErr != nil || len(tRest) != 0 {
+				return errors.New("invalid RSASSA-PSS trailerField")
+			}
+			trailerField = tf
+		}
+	}
+	if trailerField != 1 {
+		return fmt.Errorf("invalid RSASSA-PSS trailerField %d (want 1)", trailerField)
+	}
+	if saltLen < 0 {
+		return fmt.Errorf("invalid RSASSA-PSS saltLength %d", saltLen)
+	}
+	if !pssHashOID.Equal(digestOID) {
+		return fmt.Errorf("RSASSA-PSS hashAlgorithm %v disagrees with SignerInfo digestAlgorithm %v", pssHashOID, digestOID)
+	}
+	if !mgfHashOID.Equal(pssHashOID) {
+		return fmt.Errorf("RSASSA-PSS MGF1 hash %v disagrees with hashAlgorithm %v", mgfHashOID, pssHashOID)
+	}
+	hashFunc, ok := cryptoHashFromOID(pssHashOID)
+	if !ok || hashFunc == crypto.SHA224 {
+		return fmt.Errorf("unsupported RSASSA-PSS hash OID %v", pssHashOID)
+	}
+	h := hashFunc.New()
+	_, _ = h.Write(signedBytes)
+	digest := h.Sum(nil)
+	return rsa.VerifyPSS(rsaPub, hashFunc, digest, signature, &rsa.PSSOptions{
+		SaltLength: saltLen,
+		Hash:       hashFunc,
+	})
+}
+
 func verifySignedAttributes(si cmsSignerInfo, eContentType asn1.ObjectIdentifier, content []byte, ee *x509.Certificate) error {
 	rem := si.SignedAttrs.Bytes
 	ctCount := 0
 	mdCount := 0
+	stCount := 0
 	var ctAttrOID asn1.ObjectIdentifier
 	var expectedDigest []byte
 	var signingTime *time.Time
@@ -1134,23 +1653,35 @@ func verifySignedAttributes(si cmsSignerInfo, eContentType asn1.ObjectIdentifier
 		}
 		rem = next
 
+		if attr.Values.Class != asn1.ClassUniversal || attr.Values.Tag != asn1.TagSet || !attr.Values.IsCompound {
+			return fmt.Errorf("signed attribute %v values must be universal SET", attr.Type)
+		}
+
 		switch {
 		case attr.Type.Equal(oidAttrContentType):
 			ctCount++
-			if _, err := asn1.Unmarshal(attr.Values.Bytes, &ctAttrOID); err != nil {
-				return fmt.Errorf("invalid content-type attribute: %w", err)
+			rest, err := asn1.Unmarshal(attr.Values.Bytes, &ctAttrOID)
+			if err != nil || len(rest) != 0 {
+				return fmt.Errorf("invalid content-type attribute")
 			}
 		case attr.Type.Equal(oidAttrMessageDigest):
 			mdCount++
-			if _, err := asn1.Unmarshal(attr.Values.Bytes, &expectedDigest); err != nil {
-				return fmt.Errorf("invalid message-digest attribute: %w", err)
+			rest, err := asn1.Unmarshal(attr.Values.Bytes, &expectedDigest)
+			if err != nil || len(rest) != 0 {
+				return fmt.Errorf("invalid message-digest attribute")
 			}
 		case attr.Type.Equal(oidAttrSigningTime):
-			var ts time.Time
-			if _, err := asn1.Unmarshal(attr.Values.Bytes, &ts); err == nil {
-				tUTC := ts.UTC()
-				signingTime = &tUTC
+			stCount++
+			if stCount > 1 {
+				return errors.New("signed attributes must contain at most one signing-time attribute")
 			}
+			var ts time.Time
+			rest, err := asn1.Unmarshal(attr.Values.Bytes, &ts)
+			if err != nil || len(rest) != 0 {
+				return fmt.Errorf("invalid signing-time attribute")
+			}
+			tUTC := ts.UTC()
+			signingTime = &tUTC
 		}
 	}
 
@@ -1218,52 +1749,68 @@ func sortSignedAttrsSET(attrsBytes []byte) ([]byte, bool) {
 func x509SigAlgFromCMS(sigOID, digestOID asn1.ObjectIdentifier) (x509.SignatureAlgorithm, error) {
 	switch {
 	case sigOID.Equal(oidSigSHA1WithRSA):
-		return x509.SHA1WithRSA, nil
+		if digestOID.Equal(oidDigestSHA1) {
+			return x509.SHA1WithRSA, nil
+		}
 	case sigOID.Equal(oidSigSHA256WithRSA):
-		return x509.SHA256WithRSA, nil
+		if digestOID.Equal(oidDigestSHA256) {
+			return x509.SHA256WithRSA, nil
+		}
 	case sigOID.Equal(oidSigSHA384WithRSA):
-		return x509.SHA384WithRSA, nil
+		if digestOID.Equal(oidDigestSHA384) {
+			return x509.SHA384WithRSA, nil
+		}
 	case sigOID.Equal(oidSigSHA512WithRSA):
-		return x509.SHA512WithRSA, nil
+		if digestOID.Equal(oidDigestSHA512) {
+			return x509.SHA512WithRSA, nil
+		}
 	case sigOID.Equal(oidRSAEncryption):
 		switch {
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA1):
+		case digestOID.Equal(oidDigestSHA1):
 			return x509.SHA1WithRSA, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA256):
+		case digestOID.Equal(oidDigestSHA256):
 			return x509.SHA256WithRSA, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA384):
+		case digestOID.Equal(oidDigestSHA384):
 			return x509.SHA384WithRSA, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA512):
+		case digestOID.Equal(oidDigestSHA512):
 			return x509.SHA512WithRSA, nil
 		}
 	case sigOID.Equal(oidRSAPSS):
 		switch {
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA256):
+		case digestOID.Equal(oidDigestSHA256):
 			return x509.SHA256WithRSAPSS, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA384):
+		case digestOID.Equal(oidDigestSHA384):
 			return x509.SHA384WithRSAPSS, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA512):
+		case digestOID.Equal(oidDigestSHA512):
 			return x509.SHA512WithRSAPSS, nil
 		}
 	case sigOID.Equal(oidSigECDSAWithSHA1):
-		return x509.ECDSAWithSHA1, nil
+		if digestOID.Equal(oidDigestSHA1) {
+			return x509.ECDSAWithSHA1, nil
+		}
 	case sigOID.Equal(oidSigECDSAWithSHA256):
-		return x509.ECDSAWithSHA256, nil
+		if digestOID.Equal(oidDigestSHA256) {
+			return x509.ECDSAWithSHA256, nil
+		}
 	case sigOID.Equal(oidSigECDSAWithSHA384):
-		return x509.ECDSAWithSHA384, nil
+		if digestOID.Equal(oidDigestSHA384) {
+			return x509.ECDSAWithSHA384, nil
+		}
 	case sigOID.Equal(oidSigECDSAWithSHA512):
-		return x509.ECDSAWithSHA512, nil
+		if digestOID.Equal(oidDigestSHA512) {
+			return x509.ECDSAWithSHA512, nil
+		}
 	case sigOID.Equal(oidPubKeyECDSA):
 		switch {
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA1):
+		case digestOID.Equal(oidDigestSHA1):
 			return x509.ECDSAWithSHA1, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA256):
+		case digestOID.Equal(oidDigestSHA256):
 			return x509.ECDSAWithSHA256, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA384):
+		case digestOID.Equal(oidDigestSHA384):
 			return x509.ECDSAWithSHA384, nil
-		case digestOID.Equal(pkcs7.OIDDigestAlgorithmSHA512):
+		case digestOID.Equal(oidDigestSHA512):
 			return x509.ECDSAWithSHA512, nil
 		}
 	}
-	return 0, fmt.Errorf("unsupported CMS signature/digest OIDs (%v, %v)", sigOID, digestOID)
+	return 0, fmt.Errorf("unsupported or mismatched CMS signature/digest OIDs (%v, %v)", sigOID, digestOID)
 }

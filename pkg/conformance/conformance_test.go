@@ -671,3 +671,49 @@ func TestVerifyAssertionsAndWireErrorBranches(t *testing.T) {
 		t.Fatalf("expected fail on missing handshake in GET session, got %+v", r)
 	}
 }
+
+func TestLoopbackSimulateSSEHappyPath(t *testing.T) {
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/loopback/sessions/S1/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "event: ready\ndata: {\"session_id\":\"S1\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = fmt.Fprint(w, "event: handshake\ndata: {\"wire_message_id\":\"<sim-clean@test>\",\"checks\":{\"encryption\":{\"ok\":true,\"used\":true},\"compression\":{\"ok\":true,\"used\":true},\"signature\":{\"ok\":true,\"used\":true,\"alg\":\"sha-256\"},\"mic\":{\"ok\":true,\"crlf_warning\":false,\"raw_wire_mic\":\"AAA=, sha-256\",\"canonical_crlf_mic\":\"AAA=, sha-256\"}},\"webhook_preview\":{\"data\":{\"edi_summary\":{\"standard\":\"X12\",\"version\":\"00501\",\"isa_control_number\":\"000049182\",\"transaction_sets\":[{\"st_code\":\"850\"}]}}}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = fmt.Fprint(w, "event: handshake\ndata: {\"wire_message_id\":\"<sim-lf@test>\",\"checks\":{\"encryption\":{\"ok\":true,\"used\":true},\"compression\":{\"ok\":true,\"used\":true},\"signature\":{\"ok\":false,\"used\":true},\"mic\":{\"ok\":false,\"crlf_warning\":true,\"raw_wire_mic\":\"BBB=, sha-256\",\"canonical_crlf_mic\":\"AAA=, sha-256\"}}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case "/api/loopback/sessions/S1/simulate":
+			var req struct {
+				InjectLFBug bool `json:"inject_lf_bug"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			msgID := "<sim-clean@test>"
+			if req.InjectLFBug {
+				msgID = "<sim-lf@test>"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"http_status":200,"ok":true,"message_id":%q,"mdn":{"signed":true,"signature_verified":true}}`, msgID)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sseSrv.Close()
+
+	exp := ExpectedOutput{
+		EDIStandard:      "X12",
+		EDIVersion:       "00501",
+		ISAControlNumber: "000049182",
+		STCodes:          []string{"850"},
+	}
+	if err := runLoopbackSimulateSSE(context.Background(), sseSrv.Client(), sseSrv.URL, "S1", nil, exp); err != nil {
+		t.Fatalf("runLoopbackSimulateSSE failed: %v", err)
+	}
+}

@@ -16,26 +16,27 @@ import (
 )
 
 type OutboundOptions struct {
-	TargetURL          string
-	AS2From            string
-	AS2To              string
-	MessageID          string
-	Subject            string
-	Payload            []byte
-	PayloadContentType string
-	PayloadFilename    string
-	Sign               bool
-	HashAlg            string
-	Encrypt            bool
-	CipherAlg          CipherAlg
-	Compress           bool
-	CompressAfterSign  bool
-	RequestSignedMDN   bool
-	AsyncMDNURL        string
-	SenderCert         *x509.Certificate
-	SenderKey          crypto.PrivateKey
-	PartnerCert        *x509.Certificate
-	InjectBareLF       bool // Diagnostic test flag: injects bare LF into signed Part 1
+	TargetURL            string
+	AS2From              string
+	AS2To                string
+	MessageID            string
+	Subject              string
+	Payload              []byte
+	PayloadContentType   string
+	PayloadFilename      string
+	Sign                 bool
+	HashAlg              string
+	Encrypt              bool
+	CipherAlg            CipherAlg
+	Compress             bool
+	CompressAfterSign    bool
+	RequestSignedMDN     bool
+	AsyncMDNURL          string
+	SenderCert           *x509.Certificate
+	SenderKey            crypto.PrivateKey
+	PartnerCert          *x509.Certificate
+	PartnerSecondaryCert *x509.Certificate
+	InjectBareLF         bool // Diagnostic test flag: injects bare LF into signed Part 1
 }
 
 type OutboundResult struct {
@@ -71,7 +72,7 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		return nil, nil, "", fmt.Errorf("invalid Message-ID: control characters not allowed")
 	}
 	if opts.MessageID == "" {
-		opts.MessageID = NewMessageID("as2hook.dev")
+		opts.MessageID = NewMessageID("as2send.local")
 	}
 	if opts.PayloadContentType == "" {
 		opts.PayloadContentType = "application/edi-x12"
@@ -109,13 +110,22 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 	if err != nil {
 		return nil, nil, "", err
 	}
+	parsedCipher, err := ParseCipherAlg(string(opts.CipherAlg))
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	innerPayload := opts.Payload
+	if opts.Sign && !isBinaryPayload(cleanBaseCT, "", opts.Payload) {
+		innerPayload, _ = CanonicalizeCRLF(opts.Payload)
+	}
 
 	// Build inner MIME entity (Content-Type + Content-Disposition + CRLFCRLF + payload).
 	var inner bytes.Buffer
 	inner.WriteString("Content-Type: " + cleanBaseCT + "; name=\"" + safeFilename + "\"\r\n")
 	inner.WriteString("Content-Transfer-Encoding: binary\r\n")
 	inner.WriteString("Content-Disposition: attachment; filename=\"" + safeFilename + "\"\r\n\r\n")
-	inner.Write(opts.Payload)
+	inner.Write(innerPayload)
 
 	currentCT := ""
 	currentMIME := inner.Bytes()
@@ -203,12 +213,16 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		if opts.PartnerCert == nil {
 			return nil, nil, "", fmt.Errorf("partner certificate required for encryption")
 		}
-		encDER, err := EncryptCMS(currentMIME, opts.PartnerCert, opts.CipherAlg)
+		encDER, err := EncryptCMS(currentMIME, opts.PartnerCert, parsedCipher)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("encrypt outbound AS2: %w", err)
 		}
 		body = encDER
-		outerCT = `application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`
+		smimeType := "enveloped-data"
+		if parsedCipher == CipherAES256GCM || parsedCipher == CipherAES128GCM {
+			smimeType = "authEnveloped-data"
+		}
+		outerCT = fmt.Sprintf(`application/pkcs7-mime; smime-type=%s; name="smime.p7m"`, smimeType)
 		outerCTE = "binary"
 	} else {
 		if currentCT != "" && strings.HasPrefix(currentCT, "application/pkcs7-mime") {
@@ -345,6 +359,11 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 
 	if len(trimmedResp) > 0 {
 		mdn, err := ParseMDN(resp.Header.Get("Content-Type"), respBody, opts.PartnerCert)
+		if err == nil && mdn.Signed && !mdn.VerifyResult.TrustedByPartner && opts.PartnerSecondaryCert != nil {
+			if secMDN, sErr := ParseMDN(resp.Header.Get("Content-Type"), respBody, opts.PartnerSecondaryCert); sErr == nil && secMDN.VerifyResult.TrustedByPartner {
+				mdn = secMDN
+			}
+		}
 		if err != nil {
 			out.FailureReason = fmt.Sprintf("parse returned MDN (HTTP %d): %v", resp.StatusCode, err)
 			return out, fmt.Errorf("parse returned MDN (HTTP %d): %w", resp.StatusCode, err)

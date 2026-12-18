@@ -46,6 +46,7 @@ type TransactionSet struct {
 	ControlNumber string `json:"control_number"`
 	SegmentCount  int    `json:"segment_count"`
 	ReferenceID   string `json:"reference_id,omitempty"` // e.g. BEG03 PO#, BIG02 Invoice#, BSN02 Shipment#, AK102
+	groupIdx      int
 }
 
 type Segment struct {
@@ -157,28 +158,37 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 		if len(segBytes) == 0 {
 			continue
 		}
-		if len(sum.Segments) >= maxTokenizedSegments {
-			sum.SegmentsTruncated = true
-			break
-		}
 
 		sum.TotalSegments++
-		parts := splitByte(segBytes, elemSep)
-		if len(parts) == 0 {
-			continue
+		if activeTx != nil {
+			activeTxActualSegs++
 		}
-		segID := strings.TrimSpace(parts[0])
+
+		var parts []string
+		var segID string
 		if len(sum.Segments) < maxTokenizedSegments {
+			parts = splitByte(segBytes, elemSep)
+			if len(parts) == 0 {
+				continue
+			}
+			segID = strings.TrimSpace(parts[0])
 			sum.Segments = append(sum.Segments, Segment{
 				ID:       segID,
 				Elements: parts[1:],
 			})
 		} else {
 			sum.SegmentsTruncated = true
-		}
-
-		if activeTx != nil {
-			activeTxActualSegs++
+			idSlice := segBytes
+			if sepIdx := bytes.IndexByte(segBytes, elemSep); sepIdx >= 0 {
+				idSlice = segBytes[:sepIdx]
+			}
+			segID = strings.TrimSpace(string(idSlice))
+			switch segID {
+			case "ISA", "GS", "ST", "BEG", "BIG", "BSN", "AK1", "SE":
+				parts = splitByte(segBytes, elemSep)
+			default:
+				continue
+			}
 		}
 
 		switch segID {
@@ -215,6 +225,7 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 			tx := TransactionSet{
 				SetID:         elemAt(parts, 1),
 				ControlNumber: strings.TrimSpace(elemAt(parts, 2)),
+				groupIdx:      len(sum.Groups) - 1,
 			}
 			sum.Transactions = append(sum.Transactions, tx)
 			activeTx = &sum.Transactions[len(sum.Transactions)-1]
@@ -290,6 +301,20 @@ func pad15(s string) string {
 	return s + strings.Repeat(" ", 15-len(s))
 }
 
+func sanitizeX12Field(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*', '>', '~', '\r', '\n':
+			continue
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 // Synthesize997 builds a clean ANSI X12 997 Functional Acknowledgment for a parsed Summary.
 func Synthesize997(sum *Summary) string {
 	if sum == nil {
@@ -300,78 +325,102 @@ func Synthesize997(sum *Summary) string {
 	d8 := now.Format("20060102")
 	t4 := now.Format("1504")
 
-	senderQual := sum.ISA.ReceiverQual
+	senderQual := sanitizeX12Field(strings.TrimSpace(sum.ISA.ReceiverQual))
 	if len(senderQual) != 2 {
 		senderQual = "ZZ"
 	}
-	receiverQual := sum.ISA.SenderQual
+	receiverQual := sanitizeX12Field(strings.TrimSpace(sum.ISA.SenderQual))
 	if len(receiverQual) != 2 {
 		receiverQual = "ZZ"
 	}
-	ctrlNum := sum.ISA.ControlNumber
+	ctrlNum := sanitizeX12Field(strings.TrimSpace(sum.ISA.ControlNumber))
 	if len(ctrlNum) < 9 {
 		ctrlNum = strings.Repeat("0", 9-len(ctrlNum)) + ctrlNum
 	} else if len(ctrlNum) > 9 {
 		ctrlNum = ctrlNum[:9]
 	}
-	ver := sum.ISA.ControlVersion
+	ver := sanitizeX12Field(strings.TrimSpace(sum.ISA.ControlVersion))
 	if len(ver) != 5 {
 		ver = "00501"
 	}
-	usage := sum.ISA.UsageIndicator
+	repSep := "^"
+	if ver <= "00401" {
+		repSep = "U"
+	}
+	usage := sanitizeX12Field(strings.TrimSpace(sum.ISA.UsageIndicator))
 	if len(usage) != 1 {
 		usage = "P"
 	}
 
-	gsSender := strings.TrimSpace(sum.ISA.ReceiverID)
-	gsReceiver := strings.TrimSpace(sum.ISA.SenderID)
-	funcID := "PO"
-	gsCtrl := "1"
-	gsVer := "005010"
-	if len(sum.Groups) > 0 {
-		g := sum.Groups[0]
-		if g.AppReceiver != "" {
-			gsSender = g.AppReceiver
-		}
-		if g.AppSender != "" {
-			gsReceiver = g.AppSender
-		}
-		if g.FunctionalID != "" {
-			funcID = g.FunctionalID
-		}
-		if g.ControlNumber != "" {
-			gsCtrl = g.ControlNumber
-		}
-		if g.Version != "" {
-			gsVer = g.Version
-		}
+	isaSenderID := sanitizeX12Field(sum.ISA.ReceiverID)
+	isaReceiverID := sanitizeX12Field(sum.ISA.SenderID)
+
+	groups := sum.Groups
+	if len(groups) == 0 {
+		groups = []GSEnvelope{{}}
 	}
 
 	var segs []string
-	segs = append(segs, fmt.Sprintf("ISA*00*          *00*          *%s*%s*%s*%s*%s*%s*^*%s*%s*0*%s*>",
-		senderQual, pad15(sum.ISA.ReceiverID), receiverQual, pad15(sum.ISA.SenderID), d6, t4, ver, ctrlNum, usage))
-	segs = append(segs, fmt.Sprintf("GS*FA*%s*%s*%s*%s*%s*X*%s", gsSender, gsReceiver, d8, t4, gsCtrl, gsVer))
-	segs = append(segs, "ST*997*0001")
-	segs = append(segs, fmt.Sprintf("AK1*%s*%s", funcID, gsCtrl))
-	for _, tx := range sum.Transactions {
-		if tx.SetID == "" {
-			continue
+	segs = append(segs, fmt.Sprintf("ISA*00*          *00*          *%s*%s*%s*%s*%s*%s*%s*%s*%s*0*%s*>",
+		senderQual, pad15(isaSenderID), receiverQual, pad15(isaReceiverID), d6, t4, repSep, ver, ctrlNum, usage))
+
+	stSeq := 0
+	for gi, g := range groups {
+		gsSender := sanitizeX12Field(strings.TrimSpace(sum.ISA.ReceiverID))
+		gsReceiver := sanitizeX12Field(strings.TrimSpace(sum.ISA.SenderID))
+		funcID := "PO"
+		gsCtrl := fmt.Sprintf("%d", gi+1)
+		gsVer := "005010"
+		if v := sanitizeX12Field(strings.TrimSpace(g.AppReceiver)); v != "" {
+			gsSender = v
 		}
-		ctrl := tx.ControlNumber
-		if ctrl == "" {
-			ctrl = "0001"
+		if v := sanitizeX12Field(strings.TrimSpace(g.AppSender)); v != "" {
+			gsReceiver = v
 		}
-		segs = append(segs, fmt.Sprintf("AK2*%s*%s", tx.SetID, ctrl))
-		segs = append(segs, "AK5*A")
+		if v := sanitizeX12Field(strings.TrimSpace(g.FunctionalID)); v != "" {
+			funcID = v
+		}
+		if v := sanitizeX12Field(strings.TrimSpace(g.ControlNumber)); v != "" {
+			gsCtrl = v
+		}
+		if v := sanitizeX12Field(strings.TrimSpace(g.Version)); v != "" {
+			gsVer = v
+		}
+
+		var groupTxs []TransactionSet
+		for _, tx := range sum.Transactions {
+			if len(sum.Groups) == 0 || tx.groupIdx == gi || (tx.groupIdx < 0 && gi == 0) {
+				if sanitizeX12Field(strings.TrimSpace(tx.SetID)) != "" {
+					groupTxs = append(groupTxs, tx)
+				}
+			}
+		}
+
+		segs = append(segs, fmt.Sprintf("GS*FA*%s*%s*%s*%s*%s*X*%s", gsSender, gsReceiver, d8, t4, gsCtrl, gsVer))
+		stSeq++
+		stCtrl := fmt.Sprintf("%04d", stSeq)
+		stStartIdx := len(segs)
+		segs = append(segs, fmt.Sprintf("ST*997*%s", stCtrl))
+		segs = append(segs, fmt.Sprintf("AK1*%s*%s", funcID, gsCtrl))
+		for _, tx := range groupTxs {
+			setID := sanitizeX12Field(strings.TrimSpace(tx.SetID))
+			ctrl := sanitizeX12Field(strings.TrimSpace(tx.ControlNumber))
+			if ctrl == "" {
+				ctrl = "0001"
+			}
+			segs = append(segs, fmt.Sprintf("AK2*%s*%s", setID, ctrl))
+			segs = append(segs, "AK5*A")
+		}
+		txCount := len(groupTxs)
+		if txCount == 0 {
+			segs = append(segs, "AK9*R*0*0*0")
+		} else {
+			segs = append(segs, fmt.Sprintf("AK9*A*%d*%d*%d", txCount, txCount, txCount))
+		}
+		stSegCount := (len(segs) - stStartIdx) + 1 // ST through SE inclusive
+		segs = append(segs, fmt.Sprintf("SE*%d*%s", stSegCount, stCtrl))
+		segs = append(segs, fmt.Sprintf("GE*1*%s", gsCtrl))
 	}
-	txCount := len(sum.Transactions)
-	if txCount == 0 {
-		txCount = 1
-	}
-	segs = append(segs, fmt.Sprintf("AK9*A*%d*%d*%d", txCount, txCount, txCount))
-	stSegCount := len(segs) - 2 + 1 // ST through SE inclusive
-	segs = append(segs, fmt.Sprintf("SE*%d*0001", stSegCount))
-	segs = append(segs, fmt.Sprintf("GE*1*%s", gsCtrl))
-	segs = append(segs, fmt.Sprintf("IEA*1*%s", ctrlNum))
+	segs = append(segs, fmt.Sprintf("IEA*%d*%s", len(groups), ctrlNum))
 	return strings.Join(segs, "~\r\n") + "~\r\n"
 }

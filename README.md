@@ -6,7 +6,7 @@
 
 Official open-source (MIT) RFC 4130 AS2 EDI CLI, interop diagnostic harness, and Go library companion for **[as2hook.dev](https://as2hook.dev)** — the serverless AS2-to-Webhook & X12 JSON bridge for Walmart GEM, Amazon Vendor Central, DSCSA, and 3PL integrations.
 
-Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `3DES-CBC`), detached `SignedData` (`SHA-256`, `SHA-384`, `SHA-512`, `SHA-1`), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, X12 `ISA/GS/ST` inspection, and a 20-vector RFC 4130 golden conformance suite.
+Builds a single zero-CGO static binary supporting PKCS#7 `EnvelopedData` (`AES-256-CBC`, `AES-128-CBC`, `3DES-CBC`) & `AuthEnvelopedData` (`AES-256-GCM`, `AES-128-GCM`), detached `SignedData` (`SHA-256`, `SHA-384`, `SHA-512`, `SHA-1`, including RSA-PSS & ECDSA), RFC 3274 Zlib compression (`CompressedData`), zero-copy canonical CRLF MIC calculation, signed/unsigned sync/async MDN verification, X12 `ISA/GS/ST` inspection, and a 20-vector RFC 4130 golden conformance suite.
 
 **[as2hook.dev](https://as2hook.dev)** · **[Live Loopback Sandbox (No Signup)](https://as2hook.dev/#sandbox)** · **[Setup Guides](https://as2hook.dev/guides)** · **[MDN Errors](https://as2hook.dev/errors)** · **[Tenant Portal](https://as2hook.dev/app)** · **[LLMs.txt](https://as2hook.dev/llms.txt)**
 
@@ -141,7 +141,7 @@ Key primitives include `as2.ExtractSignedParts` (verbatim raw MIME boundary slic
 
 ## Testing & Verification
 
-`as2send` maintains >=90% statement coverage across all packages and runs continuously via GitHub Actions CI across Linux, macOS, and Windows, including 5 native Go fuzzers (`FuzzExtractSignedParts`, `FuzzDecompressCMS`, `FuzzParseMDN`, `FuzzParseSummary`, `FuzzReorderFlags`) and allocation benchmarks.
+`as2send` maintains >=90% statement coverage across all packages and runs continuously via GitHub Actions CI across Linux, macOS, and Windows, including 9 native Go fuzzers (`FuzzExtractSignedParts`, `FuzzExtractMultipartParts`, `FuzzSplitRawMIMEEntity`, `FuzzBerToDER`, `FuzzProcessInbound`, `FuzzDecompressCMS`, `FuzzParseMDN`, `FuzzParseSummary`, `FuzzReorderFlags`) and allocation benchmarks.
 
 ```bash
 go vet ./...

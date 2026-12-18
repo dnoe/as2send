@@ -78,7 +78,7 @@ func TestParseSummary850810856997(t *testing.T) {
 	}
 	many.WriteString("SE*262*0001~\nGE*1*1~\nIEA*1*000000001~")
 	longSum, ok := ParseSummary([]byte(many.String()))
-	if !ok || !longSum.SegmentsTruncated || len(longSum.Segments) != maxTokenizedSegments || longSum.TotalSegments != maxTokenizedSegments {
+	if !ok || !longSum.SegmentsTruncated || len(longSum.Segments) != maxTokenizedSegments || longSum.TotalSegments != 266 {
 		t.Fatalf("expected truncated segments cap, got truncated=%v len=%d total=%d", longSum.SegmentsTruncated, len(longSum.Segments), longSum.TotalSegments)
 	}
 
@@ -172,5 +172,76 @@ func TestSynthesize997(t *testing.T) {
 	}
 	if got := Synthesize997(longCtrl); !strings.Contains(got, "*123456789*0*P*>~") {
 		t.Fatalf("expected truncated 9-digit ISA control number, got %s", got)
+	}
+}
+
+func TestNIT761LargeMultiGS00401AndCustomDelimiter997(t *testing.T) {
+	// 1. 400-segment multi-transaction batch across 2 GS groups and 00401 interchange.
+	var b strings.Builder
+	b.WriteString("ISA*00*          *00*          *ZZ*ACMEPARTNER    *ZZ*AS2RECEIVER    *261208*1200*U*00401*000000042*0*P*>~\r\n")
+	b.WriteString("GS*PO*ACME1*AS22*20261208*1200*42*X*004010~\r\n")
+	b.WriteString("ST*850*0001~\r\n")
+	b.WriteString("BEG*00*NE*PO-1**20261208~\r\n")
+	for i := 0; i < 390; i++ {
+		b.WriteString("PO1*1*10*EA*49.50**VP*SKU~\r\n")
+	}
+	b.WriteString("SE*393*0001~\r\n")
+	b.WriteString("GE*1*42~\r\n")
+	b.WriteString("GS*SH*ACMESH*AS2SH*20261208*1205*43*X*004010~\r\n")
+	b.WriteString("ST*856*0002~\r\n")
+	b.WriteString("BSN*00*ASN-99*20261208*1205~\r\n")
+	b.WriteString("SE*3*0002~\r\n")
+	b.WriteString("GE*1*43~\r\n")
+	b.WriteString("GS*IN*EMPTYIN*AS2IN*20261208*1210*44*X*004010~\r\n")
+	b.WriteString("GE*0*44~\r\n")
+	b.WriteString("IEA*3*000000042~\r\n")
+
+	sum, ok := ParseSummary([]byte(b.String()))
+	if !ok {
+		t.Fatal("expected ParseSummary ok=true")
+	}
+	if !sum.SegmentsTruncated || sum.TotalSegments != 404 {
+		t.Fatalf("unexpected TotalSegments=%d truncated=%v", sum.TotalSegments, sum.SegmentsTruncated)
+	}
+	if len(sum.Groups) != 3 || len(sum.Transactions) != 2 {
+		t.Fatalf("expected 3 groups & 2 transactions, got groups=%d txs=%d", len(sum.Groups), len(sum.Transactions))
+	}
+	if sum.Transactions[1].ReferenceID != "ASN-99" || sum.Transactions[1].SegmentCount != 3 {
+		t.Fatalf("transaction after 250 segments lost: %+v", sum.Transactions[1])
+	}
+
+	ack := Synthesize997(sum)
+	ackSum, ackOK := ParseSummary([]byte(ack))
+	if !ackOK {
+		t.Fatalf("Synthesize997 produced unparseable X12:\n%s", ack)
+	}
+	if len(ackSum.Groups) != 3 || len(ackSum.Transactions) != 3 {
+		t.Fatalf("expected 3 997 functional groups & 3 ST*997 sets, got groups=%d txs=%d\n%s", len(ackSum.Groups), len(ackSum.Transactions), ack)
+	}
+	if !strings.Contains(ack, "*U*00401*") {
+		t.Fatalf("expected ISA11=U for 00401 interchange in:\n%s", ack)
+	}
+	if !strings.Contains(ack, "AK2*850*0001~") || !strings.Contains(ack, "AK2*856*0002~") || !strings.Contains(ack, "AK9*R*0*0*0~") {
+		t.Fatalf("expected AK2*850, AK2*856, and zero-tx AK9*R*0*0*0 in:\n%s", ack)
+	}
+
+	// 2. Custom-delimiter interchange containing '*', '>', '\r' in partner IDs must be stripped cleanly.
+	custom := "ISA|00|          |00|          |ZZ|ACME*1>2\r\n     |ZZ|AS2*RCV>X      |261208|1200|^|00501|000000099|0|P|:!\r\n" +
+		"GS|PO|ACME*1|AS2>2|20261208|1200|99|X|005010!\r\n" +
+		"ST|850|00*1>!\r\n" +
+		"BEG|00|NE|PO-CUST||20261208!\r\n" +
+		"SE|3|00*1>!\r\n" +
+		"GE|1|99!\r\n" +
+		"IEA|1|000000099!\r\n"
+	custSum, ok := ParseSummary([]byte(custom))
+	if !ok {
+		t.Fatal("custom delimiter ParseSummary failed")
+	}
+	custAck := Synthesize997(custSum)
+	if strings.Contains(custAck, "ACME*1") || strings.Contains(custAck, "AS2>2") || strings.Contains(custAck, "00*1>") {
+		t.Fatalf("Synthesize997 failed to strip X12 delimiter chars from custom interchange:\n%s", custAck)
+	}
+	if _, ok := ParseSummary([]byte(custAck)); !ok {
+		t.Fatalf("custom Synthesize997 output unparseable:\n%s", custAck)
 	}
 }

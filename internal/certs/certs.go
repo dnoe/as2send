@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -101,13 +102,22 @@ func CertFingerprint(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// LoadCertBytes parses an X.509 certificate from PEM-encoded bytes.
+// LoadCertBytes parses the first CERTIFICATE PEM block from raw bytes,
+// skipping non-certificate blocks such as private keys or EC parameters.
 func LoadCertBytes(raw []byte) (*x509.Certificate, error) {
-	blk, _ := pem.Decode(raw)
-	if blk == nil {
-		return nil, fmt.Errorf("no PEM block found")
+	rest := raw
+	for len(rest) > 0 {
+		blk, next := pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		rest = next
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		return x509.ParseCertificate(blk.Bytes)
 	}
-	return x509.ParseCertificate(blk.Bytes)
+	return nil, fmt.Errorf("no CERTIFICATE PEM block found")
 }
 
 // LoadCert reads and parses a PEM-encoded X.509 certificate from disk.
@@ -123,7 +133,8 @@ func LoadCert(path string) (*x509.Certificate, error) {
 	return cert, nil
 }
 
-// LoadCertAndKey reads a PEM-encoded X.509 certificate and PKCS#8 or PKCS#1 private key.
+// LoadCertAndKey reads a PEM-encoded X.509 certificate and PKCS#8, PKCS#1, or SEC 1 EC private key,
+// skipping unrelated PEM blocks (e.g. combined cert+key bundles) and verifying key-pair correspondence.
 func LoadCertAndKey(certPath, keyPath string) (*x509.Certificate, crypto.PrivateKey, error) {
 	cert, err := LoadCert(certPath)
 	if err != nil {
@@ -133,18 +144,65 @@ func LoadCertAndKey(certPath, keyPath string) (*x509.Certificate, crypto.Private
 	if err != nil {
 		return nil, nil, err
 	}
-	blk, _ := pem.Decode(raw)
-	if blk == nil {
-		return nil, nil, fmt.Errorf("no PEM block in %s", keyPath)
-	}
-	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
-	if err != nil {
-		k, err = x509.ParsePKCS1PrivateKey(blk.Bytes)
-		if err != nil {
-			return nil, nil, fmt.Errorf("parse private key %s: %w", keyPath, err)
+	var key crypto.PrivateKey
+	var lastParseErr error
+	foundKeyBlock := false
+	rest := raw
+	for len(rest) > 0 {
+		blk, next := pem.Decode(rest)
+		if blk == nil {
+			break
 		}
+		rest = next
+		if !strings.Contains(blk.Type, "PRIVATE KEY") {
+			continue
+		}
+		foundKeyBlock = true
+		k, pErr := parsePrivateKeyDER(blk.Bytes)
+		if pErr == nil {
+			key = k
+			break
+		}
+		lastParseErr = pErr
 	}
-	return cert, k, nil
+	if !foundKeyBlock {
+		return nil, nil, fmt.Errorf("no private key PEM block in %s", keyPath)
+	}
+	if key == nil {
+		return nil, nil, fmt.Errorf("parse private key %s: %w", keyPath, lastParseErr)
+	}
+	if err := verifyCertMatchesKey(cert, key, certPath, keyPath); err != nil {
+		return nil, nil, err
+	}
+	return cert, key, nil
+}
+
+func parsePrivateKeyDER(der []byte) (crypto.PrivateKey, error) {
+	if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParseECPrivateKey(der); err == nil {
+		return k, nil
+	}
+	return nil, fmt.Errorf("unsupported private key format (expected PKCS#8, PKCS#1 RSA, or SEC 1 EC)")
+}
+
+func verifyCertMatchesKey(cert *x509.Certificate, key crypto.PrivateKey, certPath, keyPath string) error {
+	pubHolder, ok := key.(interface{ Public() crypto.PublicKey })
+	if !ok {
+		return nil
+	}
+	eq, ok := pubHolder.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok {
+		return nil
+	}
+	if !eq.Equal(cert.PublicKey) {
+		return fmt.Errorf("private key in %s does not match certificate public key in %s", keyPath, certPath)
+	}
+	return nil
 }
 
 // InspectCert extracts structured metadata from a parsed X.509 certificate.

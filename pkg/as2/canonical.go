@@ -218,6 +218,9 @@ func ParseMICHeader(mic string) (digest []byte, canonAlg string, ok bool) {
 	if !hasComma {
 		return nil, "", false
 	}
+	if strings.TrimSpace(algPart) == "" {
+		return nil, "", false
+	}
 	b64Part = string(stripWhitespace([]byte(b64Part)))
 	alg, err := NormalizeMICAlg(algPart)
 	if err != nil || b64Part == "" {
@@ -547,19 +550,29 @@ func SplitRawMIMEEntity(raw []byte) (headers []byte, body []byte, usedBareLF boo
 	return nil, nil, false, fmt.Errorf("%w: missing MIME header/body separator", ErrInvalidMultipart)
 }
 
-// ExtractRawHeader performs a lightweight case-insensitive header lookup (with simple folded-line unfolding)
-// directly on raw header bytes without modifying or re-serializing the original slice.
-func ExtractRawHeader(rawHeaders []byte, name string) string {
+// ExtractRawHeaderAll extracts all header values matching name (case-insensitive) in order,
+// unfolding RFC 5322 LWSP continuation lines strictly on their own parent header.
+func ExtractRawHeaderAll(rawHeaders []byte, name string) []string {
 	target := strings.ToLower(name)
 	lines := strings.Split(string(bytes.ReplaceAll(rawHeaders, []byte("\r\n"), []byte("\n"))), "\n")
-	var val string
+	var vals []string
 	capturing := false
 	for _, line := range lines {
 		if line == "" {
+			capturing = false
 			continue
 		}
-		if (line[0] == ' ' || line[0] == '\t') && capturing {
-			val += " " + strings.TrimSpace(line)
+		if line[0] == ' ' || line[0] == '\t' {
+			if capturing && len(vals) > 0 {
+				trimmed := strings.TrimSpace(line)
+				if trimmed != "" {
+					if vals[len(vals)-1] == "" {
+						vals[len(vals)-1] = trimmed
+					} else {
+						vals[len(vals)-1] += " " + trimmed
+					}
+				}
+			}
 			continue
 		}
 		capturing = false
@@ -568,11 +581,22 @@ func ExtractRawHeader(rawHeaders []byte, name string) string {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(k), target) {
-			val = strings.TrimSpace(v)
+			vals = append(vals, strings.TrimSpace(v))
 			capturing = true
 		}
 	}
-	return val
+	return vals
+}
+
+// ExtractRawHeader performs a lightweight case-insensitive header lookup (with RFC 5322 unfolding)
+// directly on raw header bytes without modifying or re-serializing the original slice,
+// returning the first matching header field (matching net/textproto.Header.Get).
+func ExtractRawHeader(rawHeaders []byte, name string) string {
+	vals := ExtractRawHeaderAll(rawHeaders, name)
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
 }
 
 func decodeTransferBytes(body []byte, cte string) ([]byte, error) {

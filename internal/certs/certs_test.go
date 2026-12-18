@@ -125,4 +125,27 @@ func TestGenerateLoadInspectRoundtrip(t *testing.T) {
 	if ecInfo.KeyType != "ECDSA" || ecInfo.KeyBits != 256 || !ecInfo.Expired || ecInfo.DaysRemaining >= 0 {
 		t.Fatalf("unexpected ECDSA expired CertInfo: %+v", ecInfo)
 	}
+
+	// SEC 1 EC private key + combined cert/key PEM bundle + mismatched key detection.
+	ecDERKey, err := x509.MarshalECPrivateKey(ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ecDER})
+	ecCombined := append(append([]byte{}, ecCertPEM...), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecDERKey})...)
+	ecBundlePath := filepath.Join(dir, "ec_bundle.pem")
+	if err := os.WriteFile(ecBundlePath, ecCombined, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedEC, loadedECKey, err := LoadCertAndKey(ecBundlePath, ecBundlePath)
+	if err != nil || !loadedEC.Equal(ecCert) || loadedECKey == nil {
+		t.Fatalf("LoadCertAndKey SEC 1 EC bundle failed: err=%v", err)
+	}
+	if _, _, err := LoadCertAndKey(certPath, ecBundlePath); err == nil {
+		t.Fatalf("expected error when private key does not match certificate")
+	}
+	if _, err := LoadCertBytes([]byte("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n")); err == nil {
+		t.Fatalf("expected error when PEM contains no CERTIFICATE block")
+	}
+	_ = pem.EncodeToMemory
 }

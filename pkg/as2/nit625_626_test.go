@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/dnoe/as2send/internal/certs"
-	"github.com/smallstep/pkcs7"
 )
 
 func TestNIT625StreamingBERAndCorruptPaddingAndDeepBER(t *testing.T) {
@@ -182,7 +181,7 @@ func TestNIT625StreamingBERAndCorruptPaddingAndDeepBER(t *testing.T) {
 			}},
 			EncryptedContentInfo: cmsEncryptedContentInfo{
 				ContentType:                OIDCMSData,
-				ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDEncryptionAlgorithmAES256CBC, Parameters: asn1.RawValue{FullBytes: ivDER}},
+				ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{Algorithm: oidEncryptionAES256CBC, Parameters: asn1.RawValue{FullBytes: ivDER}},
 				EncryptedContent:           asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: false, Bytes: ct16},
 			},
 		}
@@ -366,15 +365,7 @@ func TestNIT626ParseMDNCTEFoldedMICOpaque(t *testing.T) {
 		t.Fatal(err)
 	}
 	innerReport := []byte("Content-Type: " + repCT + "\r\n\r\n" + string(repBody))
-	sd, err := pkcs7.NewSignedData(innerReport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
-	if err := sd.AddSigner(station.Cert, station.Key, pkcs7.SignerInfoConfig{}); err != nil {
-		t.Fatal(err)
-	}
-	opaqueMDN, err := sd.Finish()
+	opaqueMDN, err := SignOpaqueCMS(innerReport, station.Cert, station.Key, "sha-256")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,10 +403,7 @@ func TestNIT626CMSInteropAndOIDDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sd, _ := pkcs7.NewSignedData(compMIME)
-	sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
-	_ = sd.AddSigner(prtCert, prtKey, pkcs7.SignerInfoConfig{})
-	opaqueSignedComp, err := sd.Finish()
+	opaqueSignedComp, err := SignOpaqueCMS(compMIME, prtCert, prtKey, "sha-256")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,9 +448,9 @@ func TestNIT626CMSInteropAndOIDDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	oaepParamsDER, _ := asn1.Marshal(cmsRSAOAEPParams{
-		HashFunc: cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue},
+		HashFunc: cmsAlgorithmIdentifier{Algorithm: oidDigestSHA256, Parameters: asn1.NullRawValue},
 		MaskGenFunc: cmsAlgorithmIdentifier{Algorithm: oidMGF1, Parameters: asn1.RawValue{FullBytes: func() []byte {
-			b, _ := asn1.Marshal(cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDDigestAlgorithmSHA256, Parameters: asn1.NullRawValue})
+			b, _ := asn1.Marshal(cmsAlgorithmIdentifier{Algorithm: oidDigestSHA256, Parameters: asn1.NullRawValue})
 			return b
 		}()}},
 	})
@@ -479,7 +467,7 @@ func TestNIT626CMSInteropAndOIDDispatch(t *testing.T) {
 		RecipientInfos: []asn1.RawValue{{FullBytes: ktDER}},
 		EncryptedContentInfo: cmsEncryptedContentInfo{
 			ContentType:                OIDCMSData,
-			ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{Algorithm: pkcs7.OIDEncryptionAlgorithmAES256CBC, Parameters: asn1.RawValue{FullBytes: ivDER}},
+			ContentEncryptionAlgorithm: cmsAlgorithmIdentifier{Algorithm: oidEncryptionAES256CBC, Parameters: asn1.RawValue{FullBytes: ivDER}},
 			EncryptedContent:           asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: ct},
 		},
 	}
@@ -523,16 +511,12 @@ func TestNIT626CMSInteropAndOIDDispatch(t *testing.T) {
 		}
 	}
 
-	// 3. Tampered OIDAttributeContentType in SignerInfo must be rejected!
-	tamperSD, _ := pkcs7.NewSignedData([]byte("hello"))
-	_ = tamperSD.AddSigner(prtCert, prtKey, pkcs7.SignerInfoConfig{
-		ExtraSignedAttributes: []pkcs7.Attribute{{
-			Type:  oidAttrMessageDigest, // duplicate message-digest attribute
-			Value: []byte("fake"),
-		}},
-	})
-	tamperSD.Detach()
-	if badSig, err := tamperSD.Finish(); err == nil {
+	// 3. Duplicate message-digest attribute in SignerInfo must be rejected!
+	fakeMD, _ := asn1.Marshal([]byte("fake"))
+	if badSig, err := signCMS([]byte("hello"), prtCert, prtKey, "sha-256", true, cmsAttribute{
+		Type:   oidAttrMessageDigest,
+		Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: fakeMD},
+	}); err == nil {
 		vr := VerifyDetachedCMS(badSig, []byte("hello"), prtCert)
 		if vr.Verified {
 			t.Fatalf("expected VerifyDetachedCMS to reject duplicate message-digest attribute, got %+v", vr)
@@ -567,15 +551,15 @@ func TestNIT626NamingDispositionDNOAndMIME(t *testing.T) {
 	}
 
 	// 3. DNO parsing: whitespace around '=', application/pkcs7-signature, unknown =required.
-	signed, alg, errDisp, _ := parseDispositionNotificationOptions("signed-receipt-protocol = optional, application/pkcs7-signature; signed-receipt-micalg = required, sha-384")
+	signed, alg, _, errDisp, _ := parseDispositionNotificationOptions("signed-receipt-protocol = optional, application/pkcs7-signature; signed-receipt-micalg = required, sha-384")
 	if !signed || alg != "sha-384" || errDisp != "" {
 		t.Fatalf("unexpected DNO result: signed=%v alg=%q errDisp=%q", signed, alg, errDisp)
 	}
-	_, _, badMICALG, _ := parseDispositionNotificationOptions("signed-receipt-micalg = required, md5")
+	_, _, _, badMICALG, _ := parseDispositionNotificationOptions("signed-receipt-micalg = required, md5")
 	if badMICALG != "failed/Failure: unsupported-MIC-algorithms" {
 		t.Fatalf("expected unsupported-MIC-algorithms, got %q", badMICALG)
 	}
-	_, _, unkReq, _ := parseDispositionNotificationOptions("custom-extension = required, foo")
+	_, _, _, unkReq, _ := parseDispositionNotificationOptions("custom-extension = required, foo")
 	if unkReq != "failed/Failure: unsupported-format" {
 		t.Fatalf("expected unsupported-format for unknown required DNO, got %q", unkReq)
 	}

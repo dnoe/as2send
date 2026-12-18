@@ -109,6 +109,28 @@ func TestOpenSSLCMSInterop3DESCertlessAndSignedMIME(t *testing.T) {
 		}
 		checkOpenSSLSMIMEInbound(t, smimeOut, station, partner, "")
 	}
+
+	// 4. OpenSSL 3 AuthEnvelopedData (-aes256-gcm) bidirectional interop (skip if OpenSSL lacks -aes256-gcm).
+	goGCM, err := EncryptCMS([]byte(sampleX12850), station.Cert, CipherAES256GCM)
+	if err != nil {
+		t.Fatalf("EncryptCMS AES256GCM: %v", err)
+	}
+	goGCMPath := filepath.Join(dir, "go_gcm.der")
+	_ = os.WriteFile(goGCMPath, goGCM, 0600)
+	osslGCMPath := filepath.Join(dir, "ossl_gcm.der")
+	if encOut, gErr := exec.Command("openssl", "cms", "-encrypt", "-aes256-gcm", "-binary", "-in", inMIMEPath, "-outform", "DER", "-out", osslGCMPath, stCertPath).CombinedOutput(); gErr == nil {
+		osslGCMDER, _ := os.ReadFile(osslGCMPath)
+		decGCM, algGCM, dErr := DecryptCMS(osslGCMDER, station.Cert, station.Key)
+		if dErr != nil || algGCM != "aes256-gcm" || !bytes.Equal(decGCM, pt3des) {
+			t.Fatalf("DecryptCMS failed on OpenSSL -aes256-gcm: alg=%q err=%v", algGCM, dErr)
+		}
+		osslDecGCM, err := exec.Command("openssl", "cms", "-decrypt", "-inform", "DER", "-in", goGCMPath, "-recip", stCertPath, "-inkey", stKeyPath, "-binary").CombinedOutput()
+		if err != nil || !bytes.Equal(osslDecGCM, []byte(sampleX12850)) {
+			t.Fatalf("OpenSSL decrypt failed on Go AuthEnvelopedData: err=%v out=%s", err, string(osslDecGCM))
+		}
+	} else {
+		t.Logf("skipping OpenSSL -aes256-gcm check (not supported by local openssl): %s", strings.TrimSpace(string(encOut)))
+	}
 }
 
 func checkOpenSSLSMIMEInbound(t *testing.T, smimeRaw []byte, station, partner *certs.CertPair, wantAlg string) {

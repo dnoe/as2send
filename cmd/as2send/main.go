@@ -89,8 +89,8 @@ Usage:
   as2send send        --url <url> --to <as2_to> [--partner-cert <pem>] [--file <edi | ->] [flags]
   as2send loopback    [--host https://as2hook.dev] [--file <edi | ->] [--compress] [--inject-lf] [--json]
   as2send conformance [--host https://as2hook.dev] [--url <url> --to <as2_to> --partner-cert <pem>] [--filter <regex>] [--json]
-  as2send mic        <file | -> [--alg sha-256|sha-1] [--strict-crlf] [--json]
-  as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--json]
+  as2send mic        <file | -> [--alg sha-256|sha-384|sha-512|sha-1] [--strict-crlf] [--json]
+  as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--require-signed] [--json]
   as2send x12        <file | -> [--json]
   as2send keygen     [--cn as2-station] [--days 365] [--out-cert as2.pem] [--out-key as2.key] [--force] [--json]
   as2send cert-info  <cert.pem | -> [--json]
@@ -152,7 +152,7 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	partnerCertPath := fs.String("partner-cert", "", "Recipient PEM certificate (required when --encrypt)")
 	filePath := fs.String("file", "", "Payload file path or '-' for stdin (sample X12 850 if omitted)")
 	contentType := fs.String("content-type", "application/edi-x12", "Payload Content-Type")
-	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc")
+	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc, aes256-gcm, aes128-gcm")
 	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	sign := fs.Bool("sign", true, "Sign outbound AS2 message")
 	encrypt := fs.Bool("encrypt", true, "Encrypt outbound AS2 message")
@@ -165,7 +165,16 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	saveMDN := fs.String("save-mdn", "", "Optional file path to save the returned MDN with Content-Type header")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"url": true, "from": true, "to": true, "cert": true, "key": true,
+		"partner-cert": true, "file": true, "content-type": true,
+		"cipher": true, "hash": true, "async-mdn-url": true, "timeout": true, "save-mdn": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 	if strings.TrimSpace(*targetURL) == "" || strings.TrimSpace(*as2To) == "" {
@@ -257,21 +266,23 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		PartnerCert:        partnerCert,
 		InjectBareLF:       *injectLF,
 	})
-	if err != nil {
-		fmt.Fprintf(stderr, "as2send failed: %v\n", err)
-		return 1
-	}
-
-	if *saveMDN != "" && res.MDN != nil {
+	if *saveMDN != "" && res != nil && len(res.RawMDNBody) > 0 {
 		var buf bytes.Buffer
 		if res.MDNContentType != "" {
 			buf.WriteString("Content-Type: " + res.MDNContentType + "\r\n\r\n")
 		}
-		buf.Write(res.MDN.RawBody)
-		if err := os.WriteFile(*saveMDN, buf.Bytes(), 0644); err != nil {
-			fmt.Fprintf(stderr, "save MDN to %s: %v\n", *saveMDN, err)
+		buf.Write(res.RawMDNBody)
+		if wErr := os.WriteFile(*saveMDN, buf.Bytes(), 0644); wErr != nil {
+			fmt.Fprintf(stderr, "save MDN to %s: %v\n", *saveMDN, wErr)
 			return 1
 		}
+	}
+	if err != nil {
+		if *jsonOut && res != nil {
+			writeJSON(stdout, res)
+		}
+		fmt.Fprintf(stderr, "as2send failed: %v\n", err)
+		return 1
 	}
 
 	if *jsonOut {
@@ -329,7 +340,7 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	as2From := fs.String("from", "AS2SEND-CLI", "AS2-From identifier")
 	filePath := fs.String("file", "", "Payload file path or '-' for stdin (sample X12 850 if omitted)")
 	contentType := fs.String("content-type", "application/edi-x12", "Payload Content-Type")
-	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc")
+	cipherName := fs.String("cipher", "aes256-cbc", "Cipher: aes256-cbc, aes128-cbc, 3des-cbc, aes256-gcm, aes128-gcm")
 	hashAlg := fs.String("hash", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	sign := fs.Bool("sign", true, "Sign outbound AS2 message")
 	encrypt := fs.Bool("encrypt", true, "Encrypt outbound AS2 message")
@@ -338,7 +349,15 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	timeout := fs.Duration("timeout", 30*time.Second, "HTTP request timeout")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"host": true, "from": true, "file": true, "content-type": true,
+		"cipher": true, "hash": true, "timeout": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 
@@ -470,7 +489,15 @@ func cmdConformance(args []string, stdout, stderr io.Writer) int {
 	timeout := fs.Duration("timeout", 60*time.Second, "Overall HTTP timeout")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"host": true, "url": true, "to": true, "from": true, "partner-cert": true,
+		"cert": true, "key": true, "filter": true, "timeout": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 	if (*certPath == "") != (*keyPath == "") {
@@ -531,7 +558,7 @@ func cmdConformance(args []string, stdout, stderr io.Writer) int {
 func cmdMIC(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("mic", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	alg := fs.String("alg", "sha-256", "Hash algorithm: sha-256 or sha-1")
+	alg := fs.String("alg", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	strictCRLF := fs.Bool("strict-crlf", false, "Exit with code 2 if bare LF bytes are detected")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
@@ -540,7 +567,7 @@ func cmdMIC(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: as2send mic <file | -> [--alg sha-256|sha-1] [--strict-crlf] [--json]")
+		fmt.Fprintln(stderr, "usage: as2send mic <file | -> [--alg sha-256|sha-384|sha-512|sha-1] [--strict-crlf] [--json]")
 		return 2
 	}
 
@@ -593,7 +620,7 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--json]")
+		fmt.Fprintln(stderr, "usage: as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--require-signed] [--json]")
 		return 2
 	}
 
@@ -710,7 +737,11 @@ func cmdX12(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			sum.ISA.ControlNumber, sum.ISA.ControlVersion, sum.ISA.UsageIndicator)
 		fmt.Fprintf(stdout, "Delimiters:  element=%q repetition=%q component=%q segment=%q\n",
 			sum.Delimiters.Element, sum.Delimiters.Repetition, sum.Delimiters.Component, sum.Delimiters.Segment)
-		fmt.Fprintf(stdout, "Segments:    %d\n", sum.TotalSegments)
+		if sum.SegmentsTruncated {
+			fmt.Fprintf(stdout, "Segments:    %d (segment preview truncated at %d)\n", sum.TotalSegments, len(sum.Segments))
+		} else {
+			fmt.Fprintf(stdout, "Segments:    %d\n", sum.TotalSegments)
+		}
 		for _, tx := range sum.Transactions {
 			fmt.Fprintf(stdout, "Transaction: ST %s #%s (segs=%d, ref=%q)\n",
 				tx.SetID, tx.ControlNumber, tx.SegmentCount, tx.ReferenceID)
@@ -729,7 +760,14 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) int {
 	force := fs.Bool("force", false, "Overwrite existing output files")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderFlags(args, map[string]bool{
+		"cn": true, "days": true, "out-cert": true, "out-key": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 	if *days < 0 {

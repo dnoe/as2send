@@ -627,4 +627,37 @@ func TestNIT626VerifyMDNAndOutboundExitCodes(t *testing.T) {
 	if code := run([]string{"send", "--url", srv.URL, "--to", "ST", "--encrypt=false", "--unsigned-mdn"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("expected exit 0 on --unsigned-mdn without MIC, got %d stderr=%s", code, errBuf.String())
 	}
+
+	// 3. Reject unexpected positional args on no-arg commands (exit 2).
+	for _, args := range [][]string{
+		{"send", "--url", srv.URL, "--to", "ST", "--encrypt=false", "extra-arg"},
+		{"loopback", "extra-arg"},
+		{"conformance", "--host", srv.URL, "extra-arg"},
+		{"keygen", "extra-arg"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(args, nil, &out, &errBuf); code != 2 {
+			t.Fatalf("args %v exit=%d want 2", args, code)
+		}
+	}
+
+	// 4. --save-mdn and --json still persist/emit on MDN parse error.
+	badSRV := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", `multipart/report; report-type=disposition-notification; boundary="x"`)
+		_, _ = w.Write([]byte("corrupt-unparseable-mdn"))
+	}))
+	defer badSRV.Close()
+	savedCorrupt := filepath.Join(dir, "corrupt_mdn.txt")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"send", "--url", badSRV.URL, "--to", "ST", "--encrypt=false", "--save-mdn", savedCorrupt, "--json"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 on unparseable MDN, got %d", code)
+	}
+	if b, err := os.ReadFile(savedCorrupt); err != nil || !strings.Contains(string(b), "corrupt-unparseable-mdn") {
+		t.Fatalf("expected --save-mdn to save unparseable body, got err=%v body=%q", err, string(b))
+	}
+	if !strings.Contains(out.String(), "parse returned MDN") {
+		t.Fatalf("expected --json output on MDN parse error, got %s", out.String())
+	}
 }

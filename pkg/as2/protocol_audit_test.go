@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/dnoe/as2send/internal/certs"
-	"github.com/smallstep/pkcs7"
 )
 
 func TestSingleDESRejectedAnd3DESEmitsTripleDESOID(t *testing.T) {
@@ -431,14 +430,7 @@ func TestMIMEBoundaryTransportPaddingPrefixAndOpaqueSignedData(t *testing.T) {
 	// Opaque application/pkcs7-mime; smime-type=signed-data
 	partner, _ := certs.GenerateRSACertPair("opaque-partner", 365)
 	station, _ := certs.GenerateRSACertPair("opaque-station", 365)
-	sd, err := pkcs7.NewSignedData([]byte("Content-Type: application/edi-x12\r\n\r\n" + sampleX12850))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sd.AddSigner(partner.Cert, partner.Key, pkcs7.SignerInfoConfig{}); err != nil {
-		t.Fatal(err)
-	}
-	opaqueDER, err := sd.Finish()
+	opaqueDER, err := SignOpaqueCMS([]byte("Content-Type: application/edi-x12\r\n\r\n"+sampleX12850), partner.Cert, partner.Key, "sha-256")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,25 +660,14 @@ func TestExpiredAndNotYetValidPartnerCertsRejectedEvenWithSigningTime(t *testing
 	}
 
 	signWithCustomSigningTime := func(cert *x509.Certificate, priv *rsa.PrivateKey, sigTime time.Time) []byte {
-		sd, err := pkcs7.NewSignedData(part1)
+		stDER, err := asn1.Marshal(sigTime.UTC())
 		if err != nil {
 			t.Fatal(err)
 		}
-		sd.SetDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256)
-		// Embed an attacker-chosen SigningTime inside the cert's validity window.
-		cfg := pkcs7.SignerInfoConfig{
-			ExtraSignedAttributes: []pkcs7.Attribute{
-				{
-					Type:  pkcs7.OIDAttributeSigningTime,
-					Value: sigTime.UTC(),
-				},
-			},
-		}
-		if err := sd.AddSigner(cert, priv, cfg); err != nil {
-			t.Fatal(err)
-		}
-		sd.Detach()
-		der, err := sd.Finish()
+		der, err := signCMS(part1, cert, priv, "sha-256", true, cmsAttribute{
+			Type:   oidAttrSigningTime,
+			Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stDER},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
