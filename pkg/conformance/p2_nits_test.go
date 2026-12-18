@@ -18,6 +18,13 @@ func TestResolveSameOriginURLAndRedirectRefusal(t *testing.T) {
 	if err != nil || got != "https://as2hook.dev/loop/LOOP-123" {
 		t.Fatalf("same-origin URL: got %q err=%v", got, err)
 	}
+	got, err = ResolveSameOriginURL("https://as2hook.dev", "https://api.as2hook.dev/loop/LOOP-123")
+	if err != nil || got != "https://api.as2hook.dev/loop/LOOP-123" {
+		t.Fatalf("api subdomain URL: got %q err=%v", got, err)
+	}
+	if _, err := ResolveSameOriginURL("https://as2hook.dev", "http://api.as2hook.dev/loop/LOOP-123"); err == nil {
+		t.Fatal("expected error on HTTPS-to-HTTP api subdomain downgrade")
+	}
 	if _, err := ResolveSameOriginURL("https://as2hook.dev", "http://as2hook.dev/loop/LOOP-123"); err == nil {
 		t.Fatal("expected error on HTTPS-to-HTTP downgrade")
 	}

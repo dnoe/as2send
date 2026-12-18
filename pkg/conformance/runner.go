@@ -152,7 +152,12 @@ func ResolveSameOriginURL(baseHost, rawURL string) (string, error) {
 	if !target.IsAbs() {
 		target = base.ResolveReference(target)
 	}
-	if !strings.EqualFold(target.Scheme, base.Scheme) || !strings.EqualFold(target.Host, base.Host) {
+	if !strings.EqualFold(target.Scheme, base.Scheme) {
+		return "", fmt.Errorf("scheme mismatch: got %s, want %s", target.Scheme, base.Scheme)
+	}
+	sameHost := strings.EqualFold(target.Host, base.Host)
+	apiSubdomain := !strings.Contains(base.Host, ":") && strings.EqualFold(target.Host, "api."+base.Host)
+	if !sameHost && !apiSubdomain {
 		return "", fmt.Errorf("origin mismatch: got %s://%s, want %s://%s", target.Scheme, target.Host, base.Scheme, base.Host)
 	}
 	return target.String(), nil
