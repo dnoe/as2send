@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"text/tabwriter"
@@ -132,6 +133,31 @@ type simulateResponse struct {
 	MDN         *as2.ParsedMDN `json:"mdn"`
 }
 
+// ResolveSameOriginURL resolves rawURL against baseHost and rejects any URL
+// whose scheme or host differs from baseHost (preventing cross-origin SSRF or
+// HTTPS-to-HTTP downgrades from untrusted loopback session responses).
+func ResolveSameOriginURL(baseHost, rawURL string) (string, error) {
+	base, err := url.Parse(strings.TrimSpace(baseHost))
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return "", fmt.Errorf("invalid base host %q", baseHost)
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("empty URL")
+	}
+	target, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("parse URL %q: %w", rawURL, err)
+	}
+	if !target.IsAbs() {
+		target = base.ResolveReference(target)
+	}
+	if !strings.EqualFold(target.Scheme, base.Scheme) || !strings.EqualFold(target.Host, base.Host) {
+		return "", fmt.Errorf("origin mismatch: got %s://%s, want %s://%s", target.Scheme, target.Host, base.Scheme, base.Host)
+	}
+	return target.String(), nil
+}
+
 // Run executes the embedded RFC 4130 golden test vectors against a loopback host
 // (like https://as2hook.dev) or a direct RFC 4130 AS2 endpoint.
 func Run(ctx context.Context, cfg Config) (*Report, error) {
@@ -140,7 +166,18 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: cfg.Timeout}
+		client = &http.Client{
+			Timeout: cfg.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &c
 	}
 	as2From := strings.TrimSpace(cfg.AS2From)
 	if as2From == "" {
@@ -212,9 +249,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		if as2To == "" {
 			as2To = sess.SessionID
 		}
-		targetURL = sess.InboundURL
-		if strings.HasPrefix(targetURL, "/") {
-			targetURL = baseHost + targetURL
+		targetURL, err = ResolveSameOriginURL(baseHost, sess.InboundURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid loopback inbound_url: %w", err)
 		}
 		cert, err := certs.LoadCertBytes([]byte(sess.StationCertPEM))
 		if err != nil {

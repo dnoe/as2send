@@ -67,10 +67,14 @@ func UnquoteAS2Name(s string) string {
 				}
 				b.WriteByte(inner[i])
 			}
-			return b.String()
+			res := b.String()
+			if strings.TrimSpace(res) == "" {
+				return ""
+			}
+			return res
 		}
 	}
-	return strings.Trim(s, "\r\n\t")
+	return trimmed
 }
 
 // QuoteAS2Name formats an AS2-From / AS2-To name per RFC 4130 §6.2, quoting names that
@@ -367,7 +371,11 @@ func ExtractMultipartParts(contentType string, rawBody []byte) (boundary string,
 		usedBareLF = true
 	}
 
+	const maxMultipartParts = 64
 	for pos < len(rawBody) {
+		if len(parts) >= maxMultipartParts {
+			return "", nil, nil, false, fmt.Errorf("%w: exceeds maximum of %d parts", ErrInvalidMultipart, maxMultipartParts)
+		}
 		nextIdx, delimLen, endMarker, bare, found := findNextBoundary(rawBody, pos, dashBoundary)
 		if !found {
 			return "", nil, nil, false, fmt.Errorf("%w: closing boundary not found", ErrInvalidMultipart)

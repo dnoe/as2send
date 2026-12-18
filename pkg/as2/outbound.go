@@ -31,6 +31,8 @@ type OutboundOptions struct {
 	Compress             bool
 	CompressAfterSign    bool
 	RequestSignedMDN     bool
+	SuppressMDN          bool   // When true, omits Disposition-Notification-To (no MDN requested).
+	MDNNotificationTo    string // Optional RFC 2822/3798 addr-spec for Disposition-Notification-To.
 	AsyncMDNURL          string
 	SenderCert           *x509.Certificate
 	SenderKey            crypto.PrivateKey
@@ -240,8 +242,8 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		}
 	}
 
-	quotedFrom := QuoteAS2Name(UnquoteAS2Name(opts.AS2From))
-	quotedTo := QuoteAS2Name(UnquoteAS2Name(opts.AS2To))
+	quotedFrom := QuoteAS2Name(opts.AS2From)
+	quotedTo := QuoteAS2Name(opts.AS2To)
 	if quotedFrom == "" || quotedTo == "" {
 		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
 	}
@@ -261,12 +263,18 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 	} else {
 		hdrs.Set("Subject", "AS2 EDI Transmission")
 	}
-	hdrs.Set("Disposition-Notification-To", quotedFrom)
-	if opts.RequestSignedMDN {
-		hdrs.Set("Disposition-Notification-Options", buildOutboundDNO(normHash))
-	}
-	if opts.AsyncMDNURL != "" {
-		hdrs.Set("Receipt-Delivery-Option", sanitizeAS2HeaderValue(opts.AsyncMDNURL))
+	if !opts.SuppressMDN {
+		dnt := sanitizeAS2HeaderValue(opts.MDNNotificationTo)
+		if dnt == "" {
+			dnt = "edi@as2send.local"
+		}
+		hdrs.Set("Disposition-Notification-To", dnt)
+		if opts.RequestSignedMDN {
+			hdrs.Set("Disposition-Notification-Options", buildOutboundDNO(normHash))
+		}
+		if opts.AsyncMDNURL != "" {
+			hdrs.Set("Receipt-Delivery-Option", sanitizeAS2HeaderValue(opts.AsyncMDNURL))
+		}
 	}
 
 	return hdrs, body, computedMIC, nil
@@ -358,12 +366,14 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 	}
 
 	if len(trimmedResp) > 0 {
-		mdn, err := ParseMDN(resp.Header.Get("Content-Type"), respBody, opts.PartnerCert)
-		if err == nil && mdn.Signed && !mdn.VerifyResult.TrustedByPartner && opts.PartnerSecondaryCert != nil {
-			if secMDN, sErr := ParseMDN(resp.Header.Get("Content-Type"), respBody, opts.PartnerSecondaryCert); sErr == nil && secMDN.VerifyResult.TrustedByPartner {
-				mdn = secMDN
-			}
+		var verifyCerts []*x509.Certificate
+		if opts.PartnerCert != nil {
+			verifyCerts = append(verifyCerts, opts.PartnerCert)
 		}
+		if opts.PartnerSecondaryCert != nil {
+			verifyCerts = append(verifyCerts, opts.PartnerSecondaryCert)
+		}
+		mdn, err := ParseMDNWithCerts(resp.Header.Get("Content-Type"), respBody, verifyCerts)
 		if err != nil {
 			out.FailureReason = fmt.Sprintf("parse returned MDN (HTTP %d): %v", resp.StatusCode, err)
 			return out, fmt.Errorf("parse returned MDN (HTTP %d): %w", resp.StatusCode, err)

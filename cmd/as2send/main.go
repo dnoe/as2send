@@ -245,7 +245,12 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	client := &http.Client{Timeout: *timeout}
+	client := &http.Client{
+		Timeout: *timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	res, err := as2.SendOutbound(ctx, client, as2.OutboundOptions{
 		TargetURL:          *targetURL,
 		AS2From:            *as2From,
@@ -395,7 +400,12 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	client := &http.Client{Timeout: *timeout}
+	client := &http.Client{
+		Timeout: *timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	allocReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseHost+"/api/loopback/sessions", nil)
 	if err != nil {
@@ -425,9 +435,10 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if sess.AS2ID == "" {
 		sess.AS2ID = sess.SessionID
 	}
-	inboundURL := sess.InboundURL
-	if strings.HasPrefix(inboundURL, "/") {
-		inboundURL = baseHost + inboundURL
+	inboundURL, err := conformance.ResolveSameOriginURL(baseHost, sess.InboundURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid loopback inbound_url: %v\n", err)
+		return 1
 	}
 	stationCert, err := certs.LoadCertBytes([]byte(sess.StationCertPEM))
 	if err != nil {
