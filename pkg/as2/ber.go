@@ -8,6 +8,7 @@ import (
 
 const (
 	maxBERDepth = 32
+	maxBERNodes = 65536
 	maxBERBytes = 128 << 20 // 128 MiB bounded output cap against malformed BER DoS
 )
 
@@ -141,14 +142,21 @@ func berToDER(in []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: input exceeds %d bytes", ErrInvalidBER, maxBERBytes)
 	}
 	if consumed, ok := isStrictDER(in); ok {
+		if consumed != len(in) {
+			return nil, fmt.Errorf("%w: %d trailing bytes after DER element", ErrInvalidBER, len(in)-consumed)
+		}
 		return in[:consumed], nil
 	}
 
 	var stackNodes [64]berNode
 	nodes := stackNodes[:0]
-	_, totalDERLen, _, err := planBERElement(in, 0, len(in), 0, 0, false, &nodes)
+	visited := 0
+	consumed, totalDERLen, _, err := planBERElement(in, 0, len(in), 0, 0, false, &visited, &nodes)
 	if err != nil {
 		return nil, err
+	}
+	if consumed != len(in) {
+		return nil, fmt.Errorf("%w: %d trailing bytes after BER element", ErrInvalidBER, len(in)-consumed)
 	}
 	if totalDERLen > maxBERBytes {
 		return nil, fmt.Errorf("%w: output exceeds cap", ErrInvalidBER)
@@ -171,9 +179,13 @@ func berToDER(in []byte) ([]byte, error) {
 	return out, nil
 }
 
-func planBERElement(in []byte, offset, limit, depth, accBytes int, inOctetFlatten bool, nodes *[]berNode) (consumed int, derLen int, newAcc int, err error) {
+func planBERElement(in []byte, offset, limit, depth, accBytes int, inOctetFlatten bool, visited *int, nodes *[]berNode) (consumed int, derLen int, newAcc int, err error) {
 	if depth > maxBERDepth {
 		return 0, 0, 0, fmt.Errorf("%w: nesting depth exceeds %d", ErrInvalidBER, maxBERDepth)
+	}
+	*visited++
+	if *visited > maxBERNodes {
+		return 0, 0, 0, fmt.Errorf("%w: element count exceeds maxBERNodes (%d)", ErrInvalidBER, maxBERNodes)
 	}
 	if limit-offset < 2 {
 		return 0, 0, 0, fmt.Errorf("%w: truncated TLV", ErrInvalidBER)
@@ -219,7 +231,7 @@ func planBERElement(in []byte, offset, limit, depth, accBytes int, inOctetFlatte
 				foundEOC = true
 				break
 			}
-			cConsumed, cDERLen, nextAcc, err := planBERElement(in, pos, limit, depth+1, accBytes, isConstructedOctet || inOctetFlatten, nodes)
+			cConsumed, cDERLen, nextAcc, err := planBERElement(in, pos, limit, depth+1, accBytes, isConstructedOctet || inOctetFlatten, visited, nodes)
 			if err != nil {
 				return 0, 0, 0, err
 			}
@@ -287,7 +299,7 @@ func planBERElement(in []byte, offset, limit, depth, accBytes int, inOctetFlatte
 		contentDERLen := 0
 		innerPos := pos
 		for innerPos < contentEnd {
-			cConsumed, cDERLen, nextAcc, err := planBERElement(in, innerPos, contentEnd, depth+1, accBytes, isConstructedOctet || inOctetFlatten, nodes)
+			cConsumed, cDERLen, nextAcc, err := planBERElement(in, innerPos, contentEnd, depth+1, accBytes, isConstructedOctet || inOctetFlatten, visited, nodes)
 			if err != nil {
 				return 0, 0, 0, err
 			}
@@ -317,10 +329,12 @@ func planBERElement(in []byte, offset, limit, depth, accBytes int, inOctetFlatte
 		if accBytes+contentLen > maxBERBytes {
 			return 0, 0, 0, fmt.Errorf("%w: output exceeds %d bytes", ErrInvalidBER, maxBERBytes)
 		}
-		*nodes = append(*nodes, berNode{
-			payloadStart: pos,
-			payloadEnd:   contentEnd,
-		})
+		if contentLen > 0 {
+			*nodes = append(*nodes, berNode{
+				payloadStart: pos,
+				payloadEnd:   contentEnd,
+			})
+		}
 		return contentEnd - offset, contentLen, accBytes + contentLen, nil
 	}
 
@@ -367,9 +381,15 @@ func parseBERTagAt(in []byte, offset, limit int) (tagLen int, constructed bool, 
 	tagNum = 0
 	for pos < end {
 		b := in[pos]
+		if pos == offset+1 && (b&0x7f) == 0 {
+			return 0, false, 0, 0, fmt.Errorf("%w: non-minimal high-tag identifier", ErrInvalidBER)
+		}
 		pos++
 		tagNum = (tagNum << 7) | int(b&0x7f)
 		if (b & 0x80) == 0 {
+			if tagNum < 31 {
+				return 0, false, 0, 0, fmt.Errorf("%w: high-tag identifier %d < 31", ErrInvalidBER, tagNum)
+			}
 			return pos - offset, constructed, class, tagNum, nil
 		}
 	}

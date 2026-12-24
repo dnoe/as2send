@@ -683,7 +683,7 @@ func TestSignedAttributesAndMultiRecipientCoverage(t *testing.T) {
 	stOld := mkAttr(oidAttrSigningTime, time.Now().UTC().Add(-365*24*time.Hour))
 
 	// Valid
-	if err := verifySignedAttributes(mkSI([]asn1.RawValue{ctAttr, mdAttr, stValid}), dataOID, payload, station.Cert); err != nil {
+	if err := verifySignedAttributes(mkSI([]asn1.RawValue{ctAttr, mdAttr, stValid}), dataOID, payload, nil, station.Cert); err != nil {
 		t.Fatalf("expected valid signedAttrs, got %v", err)
 	}
 	// Error cases
@@ -698,7 +698,7 @@ func TestSignedAttributesAndMultiRecipientCoverage(t *testing.T) {
 		{"dup_signing_time", []asn1.RawValue{ctAttr, mdAttr, stValid, stValid}},
 		{"expired_signing_time", []asn1.RawValue{ctAttr, mdAttr, stOld}},
 	} {
-		if err := verifySignedAttributes(mkSI(tc.attrs), dataOID, payload, station.Cert); err == nil {
+		if err := verifySignedAttributes(mkSI(tc.attrs), dataOID, payload, nil, station.Cert); err == nil {
 			t.Fatalf("expected error for %s", tc.name)
 		}
 	}
@@ -711,13 +711,13 @@ func TestSignedAttributesAndMultiRecipientCoverage(t *testing.T) {
 	if err := verifySignedAttributes(cmsSignerInfo{
 		DigestAlgorithm: cmsAlgorithmIdentifier{Algorithm: oidDigestSHA256},
 		SignedAttrs:     asn1.RawValue{Bytes: nonSETAttr},
-	}, dataOID, payload, station.Cert); err == nil {
+	}, dataOID, payload, nil, station.Cert); err == nil {
 		t.Fatal("expected non-SET attribute Values error")
 	}
 	if err := verifySignedAttributes(cmsSignerInfo{
 		DigestAlgorithm: cmsAlgorithmIdentifier{Algorithm: oidDigestSHA256},
 		SignedAttrs:     asn1.RawValue{Bytes: []byte{0xff, 0x01}},
-	}, dataOID, payload, station.Cert); err == nil {
+	}, dataOID, payload, nil, station.Cert); err == nil {
 		t.Fatal("expected malformed signedAttrs error")
 	}
 

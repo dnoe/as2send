@@ -124,16 +124,20 @@ func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, Compressio
 	}
 
 	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
+	if rest, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return nil, CompressionStats{}, fmt.Errorf("%w: %v", ErrNotCompressedCMS, err)
+	} else if len(rest) != 0 {
+		return nil, CompressionStats{}, fmt.Errorf("%w: %d trailing bytes after ContentInfo", ErrNotCompressedCMS, len(rest))
 	}
 	if !ci.ContentType.Equal(OIDCMSCompressedData) {
 		return nil, CompressionStats{}, fmt.Errorf("%w: OID %v", ErrNotCompressedCMS, ci.ContentType)
 	}
 
 	var cd cmsCompressedData
-	if _, err := asn1.Unmarshal(ci.Content.Bytes, &cd); err != nil {
+	if rest, err := asn1.Unmarshal(ci.Content.Bytes, &cd); err != nil {
 		return nil, CompressionStats{}, fmt.Errorf("parse compressedData: %w", err)
+	} else if len(rest) != 0 {
+		return nil, CompressionStats{}, fmt.Errorf("parse compressedData: %d trailing bytes", len(rest))
 	}
 	if !cd.CompressionAlgorithm.Algorithm.Equal(OIDZlibCompress) {
 		return nil, CompressionStats{}, fmt.Errorf("unsupported CMS compression OID %v", cd.CompressionAlgorithm.Algorithm)
@@ -225,6 +229,9 @@ func extractOctetString(raw []byte) ([]byte, error) {
 	}
 	if pos+contentLen > len(norm) {
 		return nil, fmt.Errorf("%w: OCTET STRING truncated", ErrInvalidBER)
+	}
+	if pos+contentLen != len(norm) {
+		return nil, fmt.Errorf("%w: %d trailing bytes after OCTET STRING", ErrInvalidBER, len(norm)-(pos+contentLen))
 	}
 	return norm[pos : pos+contentLen], nil
 }

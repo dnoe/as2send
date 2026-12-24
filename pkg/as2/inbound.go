@@ -468,6 +468,16 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		res.DecryptedPayload = decodedBody
 	}
 
+	// Step 3b: Reject disposition-notification MDN MIME payloads inside inbound AS2 message processing (NIT-CVJ).
+	if isDispositionNotificationPayload(res.PayloadContentType) {
+		return finishInboundFailure(res, req,
+			"processed/Error: unexpected-processing-error",
+			"Disposition-notification MDN cannot be processed as an inbound AS2 EDI payload.",
+			fmt.Sprintf("rejected disposition-notification MDN MIME payload inside inbound AS2 message (%s)", res.PayloadContentType),
+			res.DualMIC.Algorithm,
+		)
+	}
+
 	// Step 4: Policy & signature enforcement, then MDN construction.
 	disposition := "processed"
 	humanText := fmt.Sprintf("AS2 message %s processed successfully.", msgID)
@@ -563,6 +573,21 @@ func finishInboundFailure(res *InboundResult, req InboundRequest, disposition, w
 func isPKCS7MediaType(mediaType string) bool {
 	mt := strings.ToLower(strings.TrimSpace(mediaType))
 	return mt == "application/pkcs7-mime" || mt == "application/x-pkcs7-mime"
+}
+
+func isDispositionNotificationPayload(ct string) bool {
+	mt, params, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if mt == "message/disposition-notification" {
+		return true
+	}
+	if mt == "multipart/report" && strings.EqualFold(strings.TrimSpace(params["report-type"]), "disposition-notification") {
+		return true
+	}
+	return false
 }
 
 func pkcs7HeaderSMIMEType(ct string) (isPKCS7 bool, smimeType string) {

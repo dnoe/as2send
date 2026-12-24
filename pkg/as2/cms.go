@@ -648,6 +648,13 @@ func isGCMCipherOID(oid asn1.ObjectIdentifier) bool {
 	return oid.Equal(oidEncryptionAES128GCM) || oid.Equal(oidEncryptionAES192GCM) || oid.Equal(oidEncryptionAES256GCM)
 }
 
+const (
+	maxCMSSignerInfos  = 8
+	maxCMSCertificates = 16
+	maxCMSRecipients   = 16
+	maxRSAModulusBits  = 8192
+)
+
 // DecryptCMS decrypts a PKCS#7/CMS EnvelopedData or RFC 5083 AuthEnvelopedData DER/BER payload
 // with the station's cert and key.
 func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) ([]byte, string, error) {
@@ -664,15 +671,22 @@ func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) (
 		return nil, "", fmt.Errorf("parse pkcs7 envelopedData: %w", err)
 	}
 	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
+	if rest, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return nil, "", fmt.Errorf("parse pkcs7 envelopedData: %w", err)
+	} else if len(rest) != 0 {
+		return nil, "", fmt.Errorf("parse pkcs7 envelopedData: %d trailing bytes", len(rest))
 	}
 
 	switch {
 	case ci.ContentType.Equal(oidCMSEnvelopedData):
 		var env cmsEnvelopedDataFull
-		if _, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
+		if rest, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
 			return nil, "", fmt.Errorf("parse envelopedData: %w", err)
+		} else if len(rest) != 0 {
+			return nil, "", fmt.Errorf("parse envelopedData: %d trailing bytes", len(rest))
+		}
+		if len(env.RecipientInfos) > maxCMSRecipients {
+			return nil, "", fmt.Errorf("envelopedData exceeds maxCMSRecipients (%d)", maxCMSRecipients)
 		}
 		cipherOID := env.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
 		cipherName := cipherNameFromOID(cipherOID)
@@ -706,8 +720,13 @@ func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) (
 
 	case ci.ContentType.Equal(oidCMSAuthEnvelopedData):
 		var env cmsAuthEnvelopedData
-		if _, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
+		if rest, err := asn1.Unmarshal(ci.Content.Bytes, &env); err != nil {
 			return nil, "", fmt.Errorf("parse authEnvelopedData: %w", err)
+		} else if len(rest) != 0 {
+			return nil, "", fmt.Errorf("parse authEnvelopedData: %d trailing bytes", len(rest))
+		}
+		if len(env.RecipientInfos) > maxCMSRecipients {
+			return nil, "", fmt.Errorf("authEnvelopedData exceeds maxCMSRecipients (%d)", maxCMSRecipients)
 		}
 		cipherOID := env.AuthEncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
 		cipherName := cipherNameFromOID(cipherOID)
@@ -760,7 +779,7 @@ func selectKeyTransRecipient(rawRecipients []asn1.RawValue, cert *x509.Certifica
 			continue
 		}
 		var kt cmsKeyTransRecipientInfoFull
-		if _, err := asn1.Unmarshal(raw.FullBytes, &kt); err != nil {
+		if rest, err := asn1.Unmarshal(raw.FullBytes, &kt); err != nil || len(rest) != 0 {
 			continue
 		}
 		if matchCMSIdentifier(kt.RID, cert) {
@@ -874,7 +893,7 @@ func decryptOptsForKeyAlg(alg cmsAlgorithmIdentifier, expectedKeyLen int) (crypt
 				}
 				var mgfDigest cmsAlgorithmIdentifier
 				if len(params.MaskGenFunc.Parameters.FullBytes) > 0 {
-					if _, err := asn1.Unmarshal(params.MaskGenFunc.Parameters.FullBytes, &mgfDigest); err != nil {
+					if rest, err := asn1.Unmarshal(params.MaskGenFunc.Parameters.FullBytes, &mgfDigest); err != nil || len(rest) != 0 {
 						return nil, fmt.Errorf("invalid RSA-OAEP MGF1 parameters: %w", err)
 					}
 					mh, ok := cryptoHashFromOID(mgfDigest.Algorithm)
@@ -889,7 +908,7 @@ func decryptOptsForKeyAlg(alg cmsAlgorithmIdentifier, expectedKeyLen int) (crypt
 					return nil, fmt.Errorf("unsupported RSA-OAEP PSource OID %v", params.PSourceFunc.Algorithm)
 				}
 				if len(params.PSourceFunc.Parameters.FullBytes) > 0 {
-					if _, err := asn1.Unmarshal(params.PSourceFunc.Parameters.FullBytes, &label); err != nil {
+					if rest, err := asn1.Unmarshal(params.PSourceFunc.Parameters.FullBytes, &label); err != nil || len(rest) != 0 {
 						return nil, fmt.Errorf("invalid RSA-OAEP PSource label: %w", err)
 					}
 				}
@@ -1347,15 +1366,19 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509
 		return nil, VerifyResult{Error: fmt.Sprintf("parse %s pkcs7 signedData: %v", kind, err)}
 	}
 	var ci cmsContentInfo
-	if _, err := asn1.Unmarshal(norm, &ci); err != nil {
+	if rest, err := asn1.Unmarshal(norm, &ci); err != nil {
 		return nil, VerifyResult{Error: fmt.Sprintf("parse pkcs7 signedData: %v", err)}
+	} else if len(rest) != 0 {
+		return nil, VerifyResult{Error: fmt.Sprintf("parse pkcs7 signedData: %d trailing bytes", len(rest))}
 	}
 	if !ci.ContentType.Equal(oidCMSSignedData) {
 		return nil, VerifyResult{Error: fmt.Sprintf("parse pkcs7 signedData: unexpected ContentType %v", ci.ContentType)}
 	}
 	var sd cmsSignedData
-	if _, err := asn1.Unmarshal(ci.Content.Bytes, &sd); err != nil {
+	if rest, err := asn1.Unmarshal(ci.Content.Bytes, &sd); err != nil {
 		return nil, VerifyResult{Error: fmt.Sprintf("parse pkcs7 signedData: %v", err)}
+	} else if len(rest) != 0 {
+		return nil, VerifyResult{Error: fmt.Sprintf("parse pkcs7 signedData: %d trailing bytes in signedData", len(rest))}
 	}
 
 	content := detachedContent
@@ -1370,6 +1393,13 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509
 		content = extracted
 	}
 
+	if len(sd.SignerInfos) == 0 {
+		return content, VerifyResult{Error: "signedData contains no signerInfos"}
+	}
+	if len(sd.SignerInfos) > maxCMSSignerInfos {
+		return content, VerifyResult{Error: fmt.Sprintf("signedData exceeds maxCMSSignerInfos (%d)", maxCMSSignerInfos)}
+	}
+
 	var candidates []*x509.Certificate
 	for _, pc := range partnerCerts {
 		if pc != nil && !containsCert(candidates, pc) {
@@ -1377,21 +1407,26 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509
 		}
 	}
 
-	certs := parseEmbeddedCMSCerts(sd.Certificates.Bytes)
+	certs, certErr := parseEmbeddedCMSCerts(sd.Certificates.Bytes)
+	if certErr != nil {
+		return content, VerifyResult{Error: certErr.Error()}
+	}
+	interPool := x509.NewCertPool()
+	for _, c := range certs {
+		interPool.AddCert(c)
+	}
 	for _, pc := range candidates {
 		if !containsCert(certs, pc) {
 			certs = append(certs, pc)
 		}
 	}
-	if len(sd.SignerInfos) == 0 {
-		return content, VerifyResult{Error: "signedData contains no signerInfos"}
-	}
 
+	digestCache := make(map[crypto.Hash][]byte, 2)
 	now := time.Now().UTC()
 	var fallbackRes *VerifyResult
 
 	for _, si := range sd.SignerInfos {
-		cand := verifySingleSignerInfo(si, &sd, certs, content, candidates, now)
+		cand := verifySingleSignerInfo(si, &sd, certs, interPool, content, digestCache, candidates, now)
 		if len(candidates) > 0 {
 			if cand.Verified && cand.TrustedByPartner {
 				return content, cand
@@ -1410,14 +1445,19 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509
 	return content, VerifyResult{Error: "detached signature mismatch: no valid signer"}
 }
 
-func parseEmbeddedCMSCerts(raw []byte) []*x509.Certificate {
+func parseEmbeddedCMSCerts(raw []byte) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	rem := raw
+	count := 0
 	for len(rem) > 0 {
 		var elem asn1.RawValue
 		next, err := asn1.Unmarshal(rem, &elem)
 		if err != nil || len(next) >= len(rem) {
 			break
+		}
+		count++
+		if count > maxCMSCertificates {
+			return nil, fmt.Errorf("signedData exceeds maxCMSCertificates (%d)", maxCMSCertificates)
 		}
 		if elem.Class == asn1.ClassUniversal && elem.Tag == asn1.TagSequence {
 			if c, err := x509.ParseCertificate(elem.FullBytes); err == nil {
@@ -1426,10 +1466,10 @@ func parseEmbeddedCMSCerts(raw []byte) []*x509.Certificate {
 		}
 		rem = next
 	}
-	return certs
+	return certs, nil
 }
 
-func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.Certificate, content []byte, partnerCerts []*x509.Certificate, now time.Time) VerifyResult {
+func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.Certificate, interPool *x509.CertPool, content []byte, digestCache map[crypto.Hash][]byte, partnerCerts []*x509.Certificate, now time.Time) VerifyResult {
 	res := VerifyResult{
 		DigestAlgorithm: digestAlgFromOID(si.DigestAlgorithm.Algorithm),
 	}
@@ -1445,6 +1485,10 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 		res.Error = "detached signature mismatch: missing signer certificate"
 		return res
 	}
+	if rsaPub, ok := ee.PublicKey.(*rsa.PublicKey); ok && rsaPub.N != nil && rsaPub.N.BitLen() > maxRSAModulusBits {
+		res.Error = fmt.Sprintf("signer RSA key modulus %d bits exceeds maxRSAModulusBits (%d)", rsaPub.N.BitLen(), maxRSAModulusBits)
+		return res
+	}
 	res.SignerCN = ee.Subject.CommonName
 	sum := sha256.Sum256(ee.Raw)
 	res.SignerFingerprint = hex.EncodeToString(sum[:])
@@ -1455,7 +1499,7 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 	}
 
 	if len(si.SignedAttrs.FullBytes) > 0 {
-		if err := verifySignedAttributes(si, sd.EncapContentInfo.EContentType, content, ee); err != nil {
+		if err := verifySignedAttributes(si, sd.EncapContentInfo.EContentType, content, digestCache, ee); err != nil {
 			res.Error = fmt.Sprintf("detached signature mismatch: %v", err)
 			return res
 		}
@@ -1513,15 +1557,9 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 			if !ee.Equal(partnerCert) {
 				roots := x509.NewCertPool()
 				roots.AddCert(partnerCert)
-				inter := x509.NewCertPool()
-				for _, c := range certs {
-					if c != nil && !c.Equal(ee) && !c.Equal(partnerCert) {
-						inter.AddCert(c)
-					}
-				}
 				if _, chainErr := ee.Verify(x509.VerifyOptions{
 					Roots:         roots,
-					Intermediates: inter,
+					Intermediates: interPool,
 					CurrentTime:   now,
 					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 				}); chainErr != nil {
@@ -1633,7 +1671,7 @@ func verifyRSAPSSSignature(ee *x509.Certificate, paramsRaw asn1.RawValue, digest
 	})
 }
 
-func verifySignedAttributes(si cmsSignerInfo, eContentType asn1.ObjectIdentifier, content []byte, ee *x509.Certificate) error {
+func verifySignedAttributes(si cmsSignerInfo, eContentType asn1.ObjectIdentifier, content []byte, digestCache map[crypto.Hash][]byte, ee *x509.Certificate) error {
 	rem := si.SignedAttrs.Bytes
 	ctCount := 0
 	mdCount := 0
@@ -1699,9 +1737,15 @@ func verifySignedAttributes(si cmsSignerInfo, eContentType asn1.ObjectIdentifier
 	if !ok {
 		return fmt.Errorf("unsupported digest OID %v", si.DigestAlgorithm.Algorithm)
 	}
-	h := hashFunc.New()
-	_, _ = h.Write(content)
-	actualDigest := h.Sum(nil)
+	actualDigest, cached := digestCache[hashFunc]
+	if !cached {
+		h := hashFunc.New()
+		_, _ = h.Write(content)
+		actualDigest = h.Sum(nil)
+		if digestCache != nil {
+			digestCache[hashFunc] = actualDigest
+		}
+	}
 	if len(expectedDigest) != len(actualDigest) || subtle.ConstantTimeCompare(expectedDigest, actualDigest) != 1 {
 		return errors.New("signed message-digest attribute does not match content")
 	}

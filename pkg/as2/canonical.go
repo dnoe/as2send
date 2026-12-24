@@ -607,15 +607,30 @@ func ExtractRawHeader(rawHeaders []byte, name string) string {
 	return vals[0]
 }
 
+func decodeBase64Fast(body []byte) ([]byte, error) {
+	// Go's base64.StdEncoding.Decode skips '\r' and '\n' in-place without an intermediate string copy.
+	src := body
+	if bytes.ContainsAny(body, " \t") {
+		src = stripWhitespace(body)
+	}
+	dst := make([]byte, base64.StdEncoding.DecodedLen(len(src)))
+	n, err := base64.StdEncoding.Decode(dst, src)
+	if err == nil {
+		return dst[:n], nil
+	}
+	rawSrc := bytes.TrimRight(src, "=\r\n")
+	rawDst := make([]byte, base64.RawStdEncoding.DecodedLen(len(rawSrc)))
+	n, rawErr := base64.RawStdEncoding.Decode(rawDst, rawSrc)
+	if rawErr == nil {
+		return rawDst[:n], nil
+	}
+	return nil, err
+}
+
 func decodeTransferBytes(body []byte, cte string) ([]byte, error) {
 	switch cte {
 	case "base64":
-		cleaned := stripWhitespace(body)
-		out, err := base64.StdEncoding.DecodeString(string(cleaned))
-		if err != nil {
-			out, err = base64.RawStdEncoding.DecodeString(string(cleaned))
-		}
-		return out, err
+		return decodeBase64Fast(body)
 	case "quoted-printable":
 		return io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
 	case "", "binary", "7bit", "8bit":
@@ -625,8 +640,7 @@ func decodeTransferBytes(body []byte, cte string) ([]byte, error) {
 		if first, ok := firstNonWSByte(body); !ok || first != 'M' {
 			return body, nil
 		}
-		cleaned := stripWhitespace(body)
-		if out, err := base64.StdEncoding.DecodeString(string(cleaned)); err == nil && len(out) > 0 && out[0] == 0x30 {
+		if out, err := decodeBase64Fast(body); err == nil && len(out) > 0 && out[0] == 0x30 {
 			return out, nil
 		}
 		return body, nil
@@ -641,11 +655,7 @@ func decodePayloadTransferEncoding(body []byte, cte string) ([]byte, error) {
 	case "", "binary", "7bit", "8bit":
 		return body, nil
 	case "base64":
-		cleaned := stripWhitespace(body)
-		out, err := base64.StdEncoding.DecodeString(string(cleaned))
-		if err != nil {
-			out, err = base64.RawStdEncoding.DecodeString(string(cleaned))
-		}
+		out, err := decodeBase64Fast(body)
 		if err != nil {
 			return nil, fmt.Errorf("decode base64 inner payload: %w", err)
 		}
