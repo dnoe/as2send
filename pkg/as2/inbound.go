@@ -1,6 +1,7 @@
 package as2
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/x509"
 	"encoding/base64"
@@ -64,7 +65,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		return nil, errors.New("missing required RFC 4130 header (AS2-From, AS2-To, or Message-ID)")
 	}
 
-	dno := strings.ToLower(req.Headers.Get("Disposition-Notification-Options"))
+	dno := strings.ToLower(strings.Join(req.Headers.Values("Disposition-Notification-Options"), "; "))
 	dnoSignedReq, requestedMicAlg, dnoHasMicAlg, dnoErrDisp, dnoErrDetail := parseDispositionNotificationOptions(dno)
 
 	res := &InboundResult{
@@ -256,13 +257,20 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		p1CT := ExtractRawHeader(p1Hdr, "Content-Type")
 		p1CTE := strings.ToLower(strings.TrimSpace(ExtractRawHeader(p1Hdr, "Content-Transfer-Encoding")))
 		isBinaryPart1 := isBinaryPayload(p1CT, p1CTE, p1Body)
-		skipCanon := isBinaryPart1 && countBareLF(p1Hdr) == 0
+		p1HdrBareLF := countBareLF(p1Hdr)
+		skipCanon := isBinaryPart1 && p1HdrBareLF == 0
 
-		dual := computeInboundDualMIC(sp.Part1Raw, micAlg, skipCanon)
+		var dual DualMICResult
+		if isBinaryPart1 && p1HdrBareLF > 0 {
+			// Canonicalize ONLY MIME headers when the body is binary DER (never corrupt 0x0A -> 0x0D0A in CompressedData).
+			dual = computeBinaryHeaderDualMIC(sp.Part1Raw, p1Hdr, p1Body, micAlg)
+		} else {
+			dual = computeInboundDualMIC(sp.Part1Raw, micAlg, skipCanon)
+		}
 		res.DualMIC = dual
 
 		if !vr.Verified && dual.CRLFViolation {
-			canonBytes, _ := CanonicalizeCRLF(sp.Part1Raw)
+			canonBytes := canonicalizeForMIC(sp.Part1Raw, p1Hdr, p1Body, isBinaryPart1)
 			canonVR := VerifyDetachedCMSWithCerts(sp.SignatureDER, canonBytes, partnerCerts)
 			if canonVR.Verified {
 				res.CanonicalSigPassed = true
@@ -431,9 +439,28 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			)
 		}
 
+		decodedBody, cteErr := decodePayloadTransferEncoding(currentBytes, currentCTE)
+		if cteErr != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishInboundFailure(res, req,
+					"processed/Error: decryption-failed",
+					"AS2 payload decryption failed.",
+					cteErr.Error(),
+					requestedMicAlg,
+				)
+			}
+			return finishInboundFailure(res, req,
+				"processed/Error: unexpected-processing-error",
+				"Malformed Content-Transfer-Encoding on inbound payload.",
+				cteErr.Error(),
+				requestedMicAlg,
+			)
+		}
 		// RFC 4130 §7.3.1 / RFC 5402: on encrypted-unsigned or compressed-unsigned messages,
 		// MIC covers the decrypted/uncompressed MIME entity (headers + CRLFCRLF + body).
-		micSourceBytes := req.RawBody
+		// On plain unsigned & unencrypted messages with outer CTE (base64/quoted-printable),
+		// MIC covers the decoded payload bytes.
+		micSourceBytes := decodedBody
 		if len(lastUnwrappedMIME) > 0 {
 			micSourceBytes = lastUnwrappedMIME
 		}
@@ -442,24 +469,6 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			dual, _ = ComputeDualMIC(micSourceBytes, "sha-256")
 		}
 		res.DualMIC = dual
-
-		decodedBody, cteErr := decodePayloadTransferEncoding(currentBytes, currentCTE)
-		if cteErr != nil {
-			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					cteErr.Error(),
-					dual.Algorithm,
-				)
-			}
-			return finishInboundFailure(res, req,
-				"processed/Error: unexpected-processing-error",
-				"Malformed Content-Transfer-Encoding on inbound payload.",
-				cteErr.Error(),
-				dual.Algorithm,
-			)
-		}
 		res.PayloadContentType = currentCT
 		if res.PayloadContentType == "" {
 			res.PayloadContentType = "application/edi-x12"
@@ -787,10 +796,18 @@ func isPKCS7CompressedHeader(ct string) bool {
 }
 
 func unwrapBinaryOrBase64(raw []byte, cte string) []byte {
+	normCTE := strings.ToLower(strings.TrimSpace(cte))
+	if normCTE == "base64" || normCTE == "quoted-printable" {
+		out, err := decodeTransferBytes(raw, normCTE)
+		if err == nil && len(out) > 0 {
+			return out
+		}
+		return raw
+	}
 	if len(raw) > 0 && raw[0] == 0x30 {
 		return raw
 	}
-	out, err := decodeTransferBytes(raw, strings.ToLower(strings.TrimSpace(cte)))
+	out, err := decodeTransferBytes(raw, normCTE)
 	if err == nil && len(out) > 0 {
 		return out
 	}
@@ -907,6 +924,45 @@ func collectPartnerCerts(primary *x509.Certificate, extra []*x509.Certificate) [
 		}
 	}
 	return out
+}
+
+func canonicalizeForMIC(part1Raw, p1Hdr, p1Body []byte, isBinaryPart1 bool) []byte {
+	if !isBinaryPart1 {
+		canon, _ := CanonicalizeCRLF(part1Raw)
+		return canon
+	}
+	canonHdr, _ := CanonicalizeCRLF(p1Hdr)
+	out := make([]byte, 0, len(canonHdr)+4+len(p1Body))
+	out = append(out, canonHdr...)
+	out = append(out, '\r', '\n', '\r', '\n')
+	out = append(out, p1Body...)
+	return out
+}
+
+func computeBinaryHeaderDualMIC(part1Raw, p1Hdr, p1Body []byte, micAlg string) DualMICResult {
+	canonAlg, err := NormalizeMICAlg(micAlg)
+	if err != nil {
+		canonAlg = "sha-256"
+	}
+	rawMIC, _ := ComputeMIC(part1Raw, canonAlg)
+	canonHdr, bareLFs := CanonicalizeCRLF(p1Hdr)
+	var sepBareLF int
+	if bytes.Contains(part1Raw[len(p1Hdr):len(part1Raw)-len(p1Body)], []byte("\n")) && !bytes.Contains(part1Raw[len(p1Hdr):len(part1Raw)-len(p1Body)], []byte("\r\n\r\n")) {
+		sepBareLF = countBareLF(part1Raw[len(p1Hdr) : len(part1Raw)-len(p1Body)])
+	}
+	totalBare := bareLFs + sepBareLF
+	canonBytes := make([]byte, 0, len(canonHdr)+4+len(p1Body))
+	canonBytes = append(canonBytes, canonHdr...)
+	canonBytes = append(canonBytes, '\r', '\n', '\r', '\n')
+	canonBytes = append(canonBytes, p1Body...)
+	canonMIC, _ := ComputeMIC(canonBytes, canonAlg)
+	return DualMICResult{
+		Algorithm:     canonAlg,
+		RawMIC:        rawMIC,
+		CanonicalMIC:  canonMIC,
+		BareLFCount:   totalBare,
+		CRLFViolation: totalBare > 0,
+	}
 }
 
 func computeInboundDualMIC(raw []byte, micAlg string, skipCanon bool) DualMICResult {

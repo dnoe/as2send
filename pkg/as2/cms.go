@@ -690,6 +690,9 @@ func DecryptCMS(der []byte, cert *x509.Certificate, privKey crypto.PrivateKey) (
 		}
 		cipherOID := env.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm
 		cipherName := cipherNameFromOID(cipherOID)
+		if isGCMCipherOID(cipherOID) {
+			return nil, cipherName, fmt.Errorf("AES-GCM cipher %s is only valid in RFC 5083 AuthEnvelopedData, not EnvelopedData", cipherName)
+		}
 		expectedKeyLen, err := expectedKeyLenForCipherOID(cipherOID)
 		if err != nil {
 			return nil, cipherName, err
@@ -957,7 +960,7 @@ func decryptCMSSymmetric(alg asn1.ObjectIdentifier, expectedKeyLen int, params a
 
 	switch {
 	case alg.Equal(oidEncryptionDESCBC):
-		block, err = des.NewCipher(key)
+		return nil, errors.New("unsupported weak content encryption algorithm des-cbc (56-bit DES)")
 	case alg.Equal(oidEncryptionDESEDE3CBC):
 		block, err = des.NewTripleDESCipher(key)
 	case alg.Equal(oidEncryptionAES128CBC),
@@ -977,19 +980,27 @@ func decryptCMSSymmetric(alg asn1.ObjectIdentifier, expectedKeyLen int, params a
 	}
 
 	if isGCM {
-		var gcmParams cmsGCMParameters
-		if rest, err := asn1.Unmarshal(params.FullBytes, &gcmParams); err != nil || len(rest) != 0 {
+		var rawGCM struct {
+			Nonce  []byte
+			ICVLen asn1.RawValue `asn1:"optional"`
+		}
+		if rest, err := asn1.Unmarshal(params.FullBytes, &rawGCM); err != nil || len(rest) != 0 {
 			return nil, fmt.Errorf("invalid AES-GCM parameters")
 		}
-		tagLen := gcmParams.ICVLen
-		if tagLen == 0 {
-			tagLen = 12
+		tagLen := 12
+		if len(rawGCM.ICVLen.FullBytes) > 0 {
+			if rest, err := asn1.Unmarshal(rawGCM.ICVLen.FullBytes, &tagLen); err != nil || len(rest) != 0 {
+				return nil, fmt.Errorf("invalid AES-GCM icvLen")
+			}
+			if tagLen < 12 || tagLen > 16 {
+				return nil, fmt.Errorf("invalid AES-GCM icvLen %d (must be 12..16)", tagLen)
+			}
 		}
 		gcm, err := cipher.NewGCMWithTagSize(block, tagLen)
 		if err != nil {
 			return nil, err
 		}
-		if len(gcmParams.Nonce) != gcm.NonceSize() {
+		if len(rawGCM.Nonce) != gcm.NonceSize() {
 			return nil, errors.New("invalid AES-GCM nonce length")
 		}
 		ctWithTag := ciphertext
@@ -1001,7 +1012,7 @@ func decryptCMSSymmetric(alg asn1.ObjectIdentifier, expectedKeyLen int, params a
 			copy(ctWithTag, ciphertext)
 			copy(ctWithTag[len(ciphertext):], mac)
 		}
-		return gcm.Open(nil, gcmParams.Nonce, ctWithTag, aad)
+		return gcm.Open(nil, rawGCM.Nonce, ctWithTag, aad)
 	}
 
 	var iv []byte
@@ -1083,6 +1094,7 @@ func signCMS(content []byte, cert *x509.Certificate, privKey crypto.PrivateKey, 
 	}
 
 	var sigAlgOID asn1.ObjectIdentifier
+	isECDSA := false
 	switch cert.PublicKey.(type) {
 	case *rsa.PublicKey:
 		switch hashFunc {
@@ -1096,6 +1108,7 @@ func signCMS(content []byte, cert *x509.Certificate, privKey crypto.PrivateKey, 
 			sigAlgOID = oidSigSHA512WithRSA
 		}
 	case *ecdsa.PublicKey:
+		isECDSA = true
 		switch hashFunc {
 		case crypto.SHA1:
 			sigAlgOID = oidSigECDSAWithSHA1
@@ -1234,8 +1247,14 @@ func signCMS(content []byte, cert *x509.Certificate, privKey crypto.PrivateKey, 
 					IsCompound: true,
 					Bytes:      attrBytes,
 				},
-				SignatureAlgorithm: cmsAlgorithmIdentifier{Algorithm: sigAlgOID, Parameters: asn1.NullRawValue},
-				Signature:          sig,
+				// RFC 5758 §3.2: ecdsa-with-SHA* AlgorithmIdentifier MUST omit parameters.
+				SignatureAlgorithm: func() cmsAlgorithmIdentifier {
+					if isECDSA {
+						return cmsAlgorithmIdentifier{Algorithm: sigAlgOID}
+					}
+					return cmsAlgorithmIdentifier{Algorithm: sigAlgOID, Parameters: asn1.NullRawValue}
+				}(),
+				Signature: sig,
 			},
 		},
 	}
@@ -1391,6 +1410,8 @@ func verifyCMS(sigDER, detachedContent []byte, opaque bool, partnerCerts []*x509
 			return nil, VerifyResult{Error: fmt.Sprintf("extract opaque signedData content: %v", err)}
 		}
 		content = extracted
+	} else if len(sd.EncapContentInfo.EContent.FullBytes) > 0 {
+		return nil, VerifyResult{Error: "detached pkcs7 signedData must not carry encapsulated eContent"}
 	}
 
 	if len(sd.SignerInfos) == 0 {
@@ -1533,6 +1554,14 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 		res.Error = fmt.Sprintf("signer certificate expired at %s", ee.NotAfter.UTC().Format(time.RFC3339))
 		return res
 	}
+	if ee.IsCA {
+		res.Error = "CA certificate cannot sign CMS messages"
+		return res
+	}
+	if ee.KeyUsage != 0 && (ee.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment)) == 0 {
+		res.Error = "signer certificate lacks digitalSignature or contentCommitment KeyUsage"
+		return res
+	}
 	res.Verified = true
 
 	if len(partnerCerts) > 0 {
@@ -1555,6 +1584,12 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 				continue
 			}
 			if !ee.Equal(partnerCert) {
+				if !partnerCert.IsCA {
+					if trustErr == "" {
+						trustErr = "signer certificate does not match configured partner leaf certificate"
+					}
+					continue
+				}
 				roots := x509.NewCertPool()
 				roots.AddCert(partnerCert)
 				if _, chainErr := ee.Verify(x509.VerifyOptions{
@@ -1576,9 +1611,6 @@ func verifySingleSignerInfo(si cmsSignerInfo, sd *cmsSignedData, certs []*x509.C
 			res.Error = trustErr
 			res.Verified = false
 			return res
-		}
-		if ee.KeyUsage != 0 && (ee.KeyUsage&x509.KeyUsageDigitalSignature) == 0 {
-			res.Warnings = append(res.Warnings, "partner certificate lacks digitalSignature KeyUsage")
 		}
 		res.TrustedByPartner = true
 	}
@@ -1649,8 +1681,8 @@ func verifyRSAPSSSignature(ee *x509.Certificate, paramsRaw asn1.RawValue, digest
 	if trailerField != 1 {
 		return fmt.Errorf("invalid RSASSA-PSS trailerField %d (want 1)", trailerField)
 	}
-	if saltLen < 0 {
-		return fmt.Errorf("invalid RSASSA-PSS saltLength %d", saltLen)
+	if saltLen <= 0 {
+		return fmt.Errorf("invalid RSASSA-PSS saltLength %d (must be > 0)", saltLen)
 	}
 	if !pssHashOID.Equal(digestOID) {
 		return fmt.Errorf("RSASSA-PSS hashAlgorithm %v disagrees with SignerInfo digestAlgorithm %v", pssHashOID, digestOID)

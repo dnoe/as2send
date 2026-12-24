@@ -15,9 +15,30 @@ import (
 )
 
 func TestGenerateLoadInspectRoundtrip(t *testing.T) {
-	pair, err := GenerateRSACertPair("partner.example", 0)
+	if _, err := GenerateRSACertPair("partner.example", 0); err == nil {
+		t.Fatalf("expected error for validDays=0")
+	}
+	if _, err := GenerateRSACertPair("partner.example", 106752); err == nil {
+		t.Fatalf("expected error for overflowing validDays")
+	}
+	pair, err := GenerateRSACertPair("partner.example", 365)
 	if err != nil {
 		t.Fatalf("GenerateRSACertPair: %v", err)
+	}
+	// LoadCerts parses multi-cert PEM bundles and errors cleanly on missing/invalid files.
+	bundleDir := t.TempDir()
+	bundleFile := filepath.Join(bundleDir, "bundle.pem")
+	_ = os.WriteFile(bundleFile, append(append([]byte{}, pair.CertPEM...), pair.CertPEM...), 0644)
+	if cs, err := LoadCerts(bundleFile); err != nil || len(cs) != 2 {
+		t.Fatalf("LoadCerts(bundle) got %d certs err=%v", len(cs), err)
+	}
+	if _, err := LoadCerts(filepath.Join(bundleDir, "missing.pem")); err == nil {
+		t.Fatalf("expected error for missing file")
+	}
+	badFile := filepath.Join(bundleDir, "bad.pem")
+	_ = os.WriteFile(badFile, []byte("not a pem"), 0644)
+	if _, err := LoadCerts(badFile); err == nil {
+		t.Fatalf("expected error for invalid PEM")
 	}
 	if CertFingerprint(nil) != "" {
 		t.Fatalf("expected empty fingerprint for nil cert")

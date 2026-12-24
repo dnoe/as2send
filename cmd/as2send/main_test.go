@@ -233,10 +233,15 @@ func TestSendAndVerifyMDNAndLoopback(t *testing.T) {
 		t.Fatalf("unexpected verify-mdn output: %s", out.String())
 	}
 
-	// Mismatched --expected-mic must exit 1.
+	// Mismatched valid-format --expected-mic must exit 1.
 	out.Reset()
-	if code := run([]string{"verify-mdn", mdnPath, "--expected-mic", "wrong, sha-256", "--json"}, nil, &out, &errBuf); code != 1 {
+	if code := run([]string{"verify-mdn", mdnPath, "--expected-mic", "AAAA, sha-256", "--json"}, nil, &out, &errBuf); code != 1 {
 		t.Fatalf("verify-mdn mismatched MIC exit=%d want 1", code)
+	}
+	// Malformed --expected-mic must exit 2.
+	out.Reset()
+	if code := run([]string{"verify-mdn", mdnPath, "--expected-mic", "wrong, sha-256", "--json"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("verify-mdn malformed MIC exit=%d want 2", code)
 	}
 
 	// 3. Backward-compatible flag-first invocation (without `send`).

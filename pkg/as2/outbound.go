@@ -70,11 +70,12 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 	if opts.AS2From == "" || opts.AS2To == "" {
 		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
 	}
+	opts.MessageID = strings.TrimSpace(opts.MessageID)
 	if opts.MessageID != "" && containsControlChars(opts.MessageID) {
 		return nil, nil, "", fmt.Errorf("invalid Message-ID: control characters not allowed")
 	}
 	if opts.MessageID == "" {
-		opts.MessageID = NewMessageID("as2send.local")
+		opts.MessageID = NewMessageID("as2hook.dev")
 	}
 	if opts.PayloadContentType == "" {
 		opts.PayloadContentType = "application/edi-x12"
@@ -242,8 +243,8 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 		}
 	}
 
-	quotedFrom := QuoteAS2Name(opts.AS2From)
-	quotedTo := QuoteAS2Name(opts.AS2To)
+	quotedFrom := QuoteAS2Name(UnquoteAS2Name(opts.AS2From))
+	quotedTo := QuoteAS2Name(UnquoteAS2Name(opts.AS2To))
 	if quotedFrom == "" || quotedTo == "" {
 		return nil, nil, "", fmt.Errorf("AS2From and AS2To are required")
 	}
@@ -266,7 +267,7 @@ func BuildOutbound(opts OutboundOptions) (http.Header, []byte, string, error) {
 	if !opts.SuppressMDN {
 		dnt := sanitizeAS2HeaderValue(opts.MDNNotificationTo)
 		if dnt == "" {
-			dnt = "edi@as2send.local"
+			dnt = "edi@as2hook.dev"
 		}
 		hdrs.Set("Disposition-Notification-To", dnt)
 		if opts.RequestSignedMDN {
@@ -307,8 +308,11 @@ func wrapCompressedMIME(innerMIME []byte) ([]byte, string, error) {
 // SendOutbound builds and transmits an AS2 message over HTTP(S) and parses/verifies the returned MDN.
 func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions) (*OutboundResult, error) {
 	if client == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
 		client = &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -385,7 +389,7 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 		switch {
 		case IsErrorDisposition(mdn.Disposition):
 			out.FailureReason = fmt.Sprintf("partner returned negative MDN: %s", mdn.Disposition)
-		case mdn.OriginalMessageID != "" && !strings.EqualFold(strings.TrimSpace(mdn.OriginalMessageID), msgID):
+		case strings.TrimSpace(mdn.OriginalMessageID) == "" || strings.TrimSpace(mdn.OriginalMessageID) != msgID:
 			out.FailureReason = fmt.Sprintf("MDN Original-Message-ID %q does not match sent %q", mdn.OriginalMessageID, msgID)
 		case opts.RequestSignedMDN && (!mdn.Signed || !mdn.SignatureVerified || (opts.PartnerCert != nil && !mdn.VerifyResult.TrustedByPartner)):
 			out.FailureReason = "partner MDN signature missing or unverified"

@@ -158,6 +158,7 @@ func TestSynthesize997(t *testing.T) {
 			ControlVersion: "bad",
 			UsageIndicator: "",
 		},
+		Groups:       []GSEnvelope{{FunctionalID: "PO", ControlNumber: "1", Version: "005010"}},
 		Transactions: []TransactionSet{{SetID: ""}},
 	}
 	edgeAck := Synthesize997(edge)
@@ -165,10 +166,14 @@ func TestSynthesize997(t *testing.T) {
 	if !ok || edgeParsed.ISA.ControlVersion != "00501" || edgeParsed.ISA.ControlNumber != "000000042" {
 		t.Fatalf("unexpected edge Synthesize997 parse: ok=%v sum=%+v", ok, edgeParsed)
 	}
+	if Synthesize997(&Summary{ISA: ISAEnvelope{ControlNumber: "1"}}) != "" {
+		t.Fatalf("expected empty 997 for zero-group summary")
+	}
 	longCtrl := &Summary{
 		ISA: ISAEnvelope{
 			ControlNumber: "1234567890123",
 		},
+		Groups: []GSEnvelope{{FunctionalID: "PO", ControlNumber: "1", Version: "005010"}},
 	}
 	if got := Synthesize997(longCtrl); !strings.Contains(got, "*123456789*0*P*>~") {
 		t.Fatalf("expected truncated 9-digit ISA control number, got %s", got)

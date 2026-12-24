@@ -192,8 +192,8 @@ func TestCertlessSignedDataAndSignerDigestAlgorithm(t *testing.T) {
 		t.Fatal(err)
 	}
 	vrKU := VerifyDetachedCMS(sigKU, part1, kuCert)
-	if !vrKU.Verified || !vrKU.TrustedByPartner || len(vrKU.Warnings) == 0 {
-		t.Fatalf("expected verified with KeyUsage warning, got %+v", vrKU)
+	if vrKU.Verified || vrKU.TrustedByPartner || !strings.Contains(vrKU.Error, "KeyUsage") {
+		t.Fatalf("expected rejection for missing digitalSignature/contentCommitment KeyUsage, got %+v", vrKU)
 	}
 }
 

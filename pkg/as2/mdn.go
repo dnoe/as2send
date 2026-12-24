@@ -94,7 +94,12 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	mdnReport.WriteString("Original-Recipient: rfc822; " + quotedRecipient + "\r\n")
 	mdnReport.WriteString("Final-Recipient: rfc822; " + quotedRecipient + "\r\n")
 	mdnReport.WriteString("Original-Message-ID: " + origMsgID + "\r\n")
-	mdnReport.WriteString("Disposition: automatic-action/MDN-sent-automatically; " + disposition + "\r\n")
+	dispHeader := disposition
+	lowerDisp := strings.ToLower(disposition)
+	if !strings.HasPrefix(lowerDisp, "automatic-action/") && !strings.HasPrefix(lowerDisp, "manual-action/") {
+		dispHeader = "automatic-action/MDN-sent-automatically; " + disposition
+	}
+	mdnReport.WriteString("Disposition: " + dispHeader + "\r\n")
 	if receivedMIC != "" {
 		mdnReport.WriteString("Received-Content-MIC: " + receivedMIC + "\r\n")
 	}
@@ -136,13 +141,38 @@ func BuildMDN(opts MDNOptions) (contentType string, body []byte, err error) {
 	return signedCT, signed.Bytes(), nil
 }
 
+// stripRFC2822Comments removes parenthesized RFC 2822 comments (handling nested parens and escapes).
+func stripRFC2822Comments(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && depth > 0 && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '(' {
+			depth++
+			continue
+		}
+		if s[i] == ')' && depth > 0 {
+			depth--
+			continue
+		}
+		if depth == 0 {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 // IsErrorDisposition reports whether an RFC 4130/3798 disposition string represents an error or failure.
 func IsErrorDisposition(disposition string) bool {
-	d := strings.ToLower(strings.TrimSpace(disposition))
+	d := strings.ToLower(strings.TrimSpace(stripRFC2822Comments(disposition)))
 	if d == "" {
 		return true
 	}
-	if _, after, ok := strings.Cut(d, ";"); ok {
+	if _, after, hasSemi := strings.Cut(d, ";"); hasSemi {
 		d = strings.TrimSpace(after)
 	}
 	dispType, modPart, hasMod := strings.Cut(d, "/")
@@ -155,7 +185,7 @@ func IsErrorDisposition(disposition string) bool {
 	for _, mod := range strings.Split(modPart, ",") {
 		kw, _, _ := strings.Cut(strings.TrimSpace(mod), ":")
 		kw = strings.TrimSpace(kw)
-		if kw == "error" || kw == "failure" || kw == "failed" {
+		if kw == "error" || kw == "failure" || kw == "failed" || kw == "rejected" {
 			return true
 		}
 	}
@@ -258,21 +288,26 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 		case "text/plain", "":
 			out.HumanText = strings.TrimSpace(string(decodedBody))
 		case "message/disposition-notification":
+			if foundMDNPart {
+				return nil, fmt.Errorf("duplicate message/disposition-notification subparts in MDN")
+			}
 			foundMDNPart = true
-			origIDs := ExtractRawHeaderAll(decodedBody, "Original-Message-ID")
+			// Parse only RFC 3798 per-message and per-recipient header blocks (up to 2 blocks).
+			mdnHeaderBytes := extractRFC3798HeaderBlocks(decodedBody)
+			origIDs := ExtractRawHeaderAll(mdnHeaderBytes, "Original-Message-ID")
 			if len(origIDs) > 1 {
 				return nil, fmt.Errorf("duplicate Original-Message-ID headers in MDN")
 			}
-			disps := ExtractRawHeaderAll(decodedBody, "Disposition")
+			disps := ExtractRawHeaderAll(mdnHeaderBytes, "Disposition")
 			if len(disps) > 1 {
 				return nil, fmt.Errorf("duplicate Disposition headers in MDN")
 			}
-			mics := ExtractRawHeaderAll(decodedBody, "Received-Content-MIC")
+			mics := ExtractRawHeaderAll(mdnHeaderBytes, "Received-Content-MIC")
 			if len(mics) > 1 {
 				return nil, fmt.Errorf("duplicate Received-Content-MIC headers in MDN")
 			}
-			out.ReportingUA = ExtractRawHeader(decodedBody, "Reporting-UA")
-			out.FinalRecipient = ExtractRawHeader(decodedBody, "Final-Recipient")
+			out.ReportingUA = ExtractRawHeader(mdnHeaderBytes, "Reporting-UA")
+			out.FinalRecipient = ExtractRawHeader(mdnHeaderBytes, "Final-Recipient")
 			if len(origIDs) == 1 {
 				out.OriginalMessageID = origIDs[0]
 			}
@@ -291,6 +326,34 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 		return nil, fmt.Errorf("MDN missing required Disposition header")
 	}
 	return out, nil
+}
+
+// extractRFC3798HeaderBlocks keeps at most the two RFC 3798 header groups
+// (per-message and per-recipient) separated by blank lines.
+func extractRFC3798HeaderBlocks(raw []byte) []byte {
+	norm := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	lines := bytes.Split(norm, []byte("\n"))
+	var out bytes.Buffer
+	groups := 0
+	inGroup := false
+	for _, line := range lines {
+		if len(bytes.TrimSpace(line)) == 0 {
+			if inGroup {
+				groups++
+				inGroup = false
+				if groups >= 2 {
+					break
+				}
+			}
+			continue
+		}
+		if !inGroup {
+			inGroup = true
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	return out.Bytes()
 }
 
 func wrapBase6476(raw []byte) string {

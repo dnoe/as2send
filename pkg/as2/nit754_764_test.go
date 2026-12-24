@@ -391,7 +391,7 @@ func TestNIT757AuthEnvelopedDataGCMAndFailClosedPKCS7(t *testing.T) {
 	plainGCM := []byte("AUTH-ATTRS-AAD-TEST")
 	sealed := gcm.Seal(nil, nonce, plainGCM, aad)
 	encKey, _ := rsa.EncryptPKCS1v15(rand.Reader, &station.Key.PublicKey, cek)
-	gcmParamDER, _ := asn1.Marshal(cmsGCMParameters{Nonce: nonce}) // ICVLen omitted -> defaults to 12 per RFC 5084
+	gcmParamDER, _ := asn1.Marshal(struct{ Nonce []byte }{Nonce: nonce}) // ICVLen truly omitted -> defaults to 12 per RFC 5084
 	ktDER, _ := asn1.Marshal(cmsKeyTransRecipientInfoFull{
 		Version: 0,
 		RID: func() asn1.RawValue {

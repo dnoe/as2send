@@ -372,6 +372,7 @@ func ExtractMultipartParts(contentType string, rawBody []byte) (boundary string,
 	}
 
 	const maxMultipartParts = 64
+	closed := false
 	for pos < len(rawBody) {
 		if len(parts) >= maxMultipartParts {
 			return "", nil, nil, false, fmt.Errorf("%w: exceeds maximum of %d parts", ErrInvalidMultipart, maxMultipartParts)
@@ -386,8 +387,12 @@ func ExtractMultipartParts(contentType string, rawBody []byte) (boundary string,
 		parts = append(parts, rawBody[pos:nextIdx])
 		pos = nextIdx + delimLen
 		if endMarker {
+			closed = true
 			break
 		}
+	}
+	if !closed {
+		return "", nil, nil, false, fmt.Errorf("%w: missing closing boundary delimiter", ErrInvalidMultipart)
 	}
 	if len(parts) == 0 {
 		return "", nil, nil, false, fmt.Errorf("%w: zero parts found", ErrInvalidMultipart)

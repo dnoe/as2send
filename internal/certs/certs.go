@@ -46,18 +46,21 @@ func GenerateRSACertPair(commonName string, validDays int) (*CertPair, error) {
 	if commonName == "" {
 		commonName = "as2-station"
 	}
-	if validDays <= 0 {
-		validDays = 365
+	if validDays <= 0 || validDays > 36500 {
+		return nil, fmt.Errorf("validDays must be between 1 and 36500, got %d", validDays)
 	}
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
 	}
-	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	// RFC 5280: serial number must be positive (1..2^159-1).
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 159)
+	serialLimit.Sub(serialLimit, big.NewInt(1))
 	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
 		return nil, err
 	}
+	serial.Add(serial, big.NewInt(1))
 	now := time.Now().UTC().Add(-5 * time.Minute)
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -66,7 +69,7 @@ func GenerateRSACertPair(commonName string, validDays int) (*CertPair, error) {
 			Organization: []string{"as2send"},
 		},
 		NotBefore:             now,
-		NotAfter:              now.Add(time.Duration(validDays) * 24 * time.Hour),
+		NotAfter:              now.AddDate(0, 0, validDays),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 		BasicConstraintsValid: true,
@@ -102,9 +105,9 @@ func CertFingerprint(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// LoadCertBytes parses the first CERTIFICATE PEM block from raw bytes,
-// skipping non-certificate blocks such as private keys or EC parameters.
-func LoadCertBytes(raw []byte) (*x509.Certificate, error) {
+// LoadCertsBytes parses all CERTIFICATE PEM blocks from raw bytes.
+func LoadCertsBytes(raw []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
 	rest := raw
 	for len(rest) > 0 {
 		blk, next := pem.Decode(rest)
@@ -115,9 +118,39 @@ func LoadCertBytes(raw []byte) (*x509.Certificate, error) {
 		if blk.Type != "CERTIFICATE" {
 			continue
 		}
-		return x509.ParseCertificate(blk.Bytes)
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, c)
 	}
-	return nil, fmt.Errorf("no CERTIFICATE PEM block found")
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("no CERTIFICATE PEM block found")
+	}
+	return certs, nil
+}
+
+// LoadCerts reads and parses all PEM-encoded X.509 certificates from disk.
+func LoadCerts(path string) ([]*x509.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	certs, err := LoadCertsBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return certs, nil
+}
+
+// LoadCertBytes parses the first CERTIFICATE PEM block from raw bytes,
+// skipping non-certificate blocks such as private keys or EC parameters.
+func LoadCertBytes(raw []byte) (*x509.Certificate, error) {
+	certs, err := LoadCertsBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	return certs[0], nil
 }
 
 // LoadCert reads and parses a PEM-encoded X.509 certificate from disk.

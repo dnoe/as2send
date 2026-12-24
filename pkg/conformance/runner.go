@@ -134,8 +134,8 @@ type simulateResponse struct {
 }
 
 // ResolveSameOriginURL resolves rawURL against baseHost and rejects any URL
-// whose scheme or host differs from baseHost (preventing cross-origin SSRF or
-// HTTPS-to-HTTP downgrades from untrusted loopback session responses).
+// whose scheme, userinfo, or origin differs from baseHost (preventing cross-origin SSRF,
+// userinfo Authorization injection, or HTTPS-to-HTTP downgrades).
 func ResolveSameOriginURL(baseHost, rawURL string) (string, error) {
 	base, err := url.Parse(strings.TrimSpace(baseHost))
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
@@ -152,11 +152,26 @@ func ResolveSameOriginURL(baseHost, rawURL string) (string, error) {
 	if !target.IsAbs() {
 		target = base.ResolveReference(target)
 	}
+	if target.User != nil {
+		return "", errors.New("URL must not contain userinfo")
+	}
 	if !strings.EqualFold(target.Scheme, base.Scheme) {
 		return "", fmt.Errorf("scheme mismatch: got %s, want %s", target.Scheme, base.Scheme)
 	}
-	sameHost := strings.EqualFold(target.Host, base.Host)
-	apiSubdomain := !strings.Contains(base.Host, ":") && strings.EqualFold(target.Host, "api."+base.Host)
+	normPort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	bHost := strings.ToLower(base.Hostname())
+	tHost := strings.ToLower(target.Hostname())
+	samePort := normPort(base) == normPort(target)
+	sameHost := tHost == bHost && samePort
+	apiSubdomain := !strings.Contains(base.Host, ":") && tHost == "api."+bHost && samePort
 	if !sameHost && !apiSubdomain {
 		return "", fmt.Errorf("origin mismatch: got %s://%s, want %s://%s", target.Scheme, target.Host, base.Scheme, base.Host)
 	}
@@ -629,7 +644,7 @@ func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, 
 	}
 
 	frames := make(chan sseFrame, 32)
-	go readSSEStream(sseResp.Body, frames)
+	go readSSEStream(sseCtx, sseResp.Body, frames)
 
 	if err := waitSSEEvent(sseCtx, frames, "ready", nil); err != nil {
 		return fmt.Errorf("wait SSE ready: %w", err)
@@ -711,19 +726,33 @@ func triggerLoopbackSimulate(ctx context.Context, client *http.Client, baseHost,
 	return &out, nil
 }
 
-func readSSEStream(r io.Reader, out chan<- sseFrame) {
+const maxSSEDataBytes = 1 << 20
+
+func readSSEStream(ctx context.Context, r io.Reader, out chan<- sseFrame) {
 	defer close(out)
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxSSEDataBytes)
 	var curEvent string
 	var dataLines []string
+	dataBytes := 0
+	send := func(f sseFrame) bool {
+		select {
+		case out <- f:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for sc.Scan() {
 		line := sc.Text()
 		if line == "" {
 			if curEvent != "" || len(dataLines) > 0 {
-				out <- sseFrame{Event: curEvent, Data: strings.Join(dataLines, "\n")}
+				if !send(sseFrame{Event: curEvent, Data: strings.Join(dataLines, "\n")}) {
+					return
+				}
 				curEvent = ""
 				dataLines = nil
+				dataBytes = 0
 			}
 			continue
 		}
@@ -733,11 +762,17 @@ func readSSEStream(r io.Reader, out chan<- sseFrame) {
 		if strings.HasPrefix(line, "event:") {
 			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		} else if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			chunk := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			dataBytes += len(chunk) + 1
+			if dataBytes > maxSSEDataBytes {
+				send(sseFrame{Err: errors.New("SSE event data exceeds 1 MiB limit")})
+				return
+			}
+			dataLines = append(dataLines, chunk)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		out <- sseFrame{Err: err}
+		send(sseFrame{Err: err})
 	}
 }
 

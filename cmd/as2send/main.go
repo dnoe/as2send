@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -65,7 +66,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "cert-info":
 		return cmdCertInfo(args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "as2send %s (%s)\n", version, commit)
+		v, c := version, commit
+		if v == "0.1.0" && c == "dev" {
+			if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+				v = bi.Main.Version
+			}
+		}
+		fmt.Fprintf(stdout, "as2send %s (%s)\n", v, c)
 		return 0
 	case "help", "-h", "--help":
 		printUsage(stdout)
@@ -124,11 +131,32 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	return append(flags, pos...)
 }
 
+const maxInputBytes = 64 << 20
+
 func readInput(target string, stdin io.Reader) ([]byte, error) {
 	if target == "-" {
-		return io.ReadAll(io.LimitReader(stdin, 64<<20))
+		data, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxInputBytes {
+			return nil, fmt.Errorf("input exceeds 64 MiB limit")
+		}
+		return data, nil
 	}
-	return os.ReadFile(target)
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxInputBytes {
+		return nil, fmt.Errorf("%s: input exceeds 64 MiB limit", target)
+	}
+	return data, nil
 }
 
 func writeJSON(w io.Writer, v any) {
@@ -243,6 +271,9 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if *timeout <= 0 {
+		*timeout = 60 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	client := &http.Client{
@@ -398,6 +429,9 @@ func cmdLoopback(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if *timeout <= 0 {
+		*timeout = 60 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	client := &http.Client{
@@ -547,6 +581,9 @@ func cmdConformance(args []string, stdout, stderr io.Writer) int {
 		cfg.PartnerCertPEM = pemBytes
 	}
 
+	if *timeout <= 0 {
+		*timeout = 60 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	rep, err := conformance.Run(ctx, cfg)
@@ -571,14 +608,18 @@ func cmdMIC(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	alg := fs.String("alg", "sha-256", "Hash algorithm: sha-256, sha-384, sha-512, or sha-1")
 	strictCRLF := fs.Bool("strict-crlf", false, "Exit with code 2 if bare LF bytes are detected")
+	rawMode := fs.Bool("raw", false, "Hash raw input bytes without extracting multipart/signed Part 1")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
 	reordered := reorderFlags(args, map[string]bool{"alg": true})
 	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: as2send mic <file | -> [--alg sha-256|sha-384|sha-512|sha-1] [--strict-crlf] [--json]")
+		fmt.Fprintln(stderr, "usage: as2send mic <file | -> [--alg sha-256|sha-384|sha-512|sha-1] [--strict-crlf] [--raw] [--json]")
 		return 2
 	}
 
@@ -587,7 +628,17 @@ func cmdMIC(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "read input: %v\n", err)
 		return 1
 	}
-	res, err := as2.ComputeDualMIC(raw, *alg)
+	target := raw
+	if !*rawMode {
+		if hdr, body, _, sErr := as2.SplitRawMIMEEntity(raw); sErr == nil {
+			if ct := as2.ExtractRawHeader(hdr, "Content-Type"); strings.Contains(strings.ToLower(ct), "multipart/signed") {
+				if sp, pErr := as2.ExtractSignedParts(ct, body); pErr == nil {
+					target = sp.Part1Raw
+				}
+			}
+		}
+	}
+	res, err := as2.ComputeDualMIC(target, *alg)
 	if err != nil {
 		fmt.Fprintf(stderr, "compute MIC: %v\n", err)
 		return 2
@@ -617,22 +668,34 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("verify-mdn", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	contentType := fs.String("content-type", "", "MDN Content-Type header (auto-detected if input contains MIME headers)")
-	partnerCertPath := fs.String("partner-cert", "", "Optional partner PEM certificate to pin MDN signer against")
+	partnerCertPath := fs.String("partner-cert", "", "Partner PEM certificate (or bundle) to pin MDN signer against")
 	expectedMIC := fs.String("expected-mic", "", "Optional expected Received-Content-MIC string")
+	expectedMsgID := fs.String("expected-message-id", "", "Optional expected Original-Message-ID")
 	requireSigned := fs.Bool("require-signed", false, "Require MDN to be cryptographically signed")
+	insecureAllowUntrusted := fs.Bool("insecure-allow-untrusted-mdn-signer", false, "Allow self-signed/unpinned MDN signers when --partner-cert is omitted")
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
 
 	reordered := reorderFlags(args, map[string]bool{
-		"content-type": true,
-		"partner-cert": true,
-		"expected-mic": true,
+		"content-type":        true,
+		"partner-cert":        true,
+		"expected-mic":        true,
+		"expected-message-id": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--require-signed] [--json]")
+		fmt.Fprintln(stderr, "usage: as2send verify-mdn <mdn_file | -> [--content-type <ct>] [--partner-cert <pem>] [--expected-mic <mic>] [--expected-message-id <id>] [--require-signed] [--json]")
 		return 2
+	}
+	if strings.TrimSpace(*expectedMIC) != "" {
+		if _, _, ok := as2.ParseMICHeader(*expectedMIC); !ok {
+			fmt.Fprintln(stderr, "error: invalid --expected-mic format (expected '<base64>, <alg>')")
+			return 2
+		}
 	}
 
 	raw, err := readInput(fs.Arg(0), stdin)
@@ -644,7 +707,8 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	ct := strings.TrimSpace(*contentType)
 	body := raw
 	if !bytes.HasPrefix(bytes.TrimLeft(raw, " \t\r\n"), []byte("--")) {
-		if hdr, parsedBody, _, splitErr := as2.SplitRawMIMEEntity(raw); splitErr == nil {
+		trimmed := bytes.TrimLeft(raw, "\r\n")
+		if hdr, parsedBody, _, splitErr := as2.SplitRawMIMEEntity(trimmed); splitErr == nil {
 			if hdrCT := as2.ExtractRawHeader(hdr, "Content-Type"); hdrCT != "" {
 				if ct == "" {
 					ct = hdrCT
@@ -658,17 +722,17 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	var partnerCert *x509.Certificate
+	var partnerCerts []*x509.Certificate
 	if *partnerCertPath != "" {
-		c, err := certs.LoadCert(*partnerCertPath)
+		cs, err := certs.LoadCerts(*partnerCertPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "load partner cert: %v\n", err)
 			return 1
 		}
-		partnerCert = c
+		partnerCerts = cs
 	}
 
-	mdn, err := as2.ParseMDN(ct, body, partnerCert)
+	mdn, err := as2.ParseMDNWithCerts(ct, body, partnerCerts)
 	if err != nil {
 		fmt.Fprintf(stderr, "parse MDN: %v\n", err)
 		return 1
@@ -678,15 +742,19 @@ func cmdVerifyMDN(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if strings.TrimSpace(*expectedMIC) != "" {
 		micMatch = as2.MICsEqual(mdn.ReceivedMIC, *expectedMIC)
 	}
+	msgIDMatch := true
+	if expID := strings.TrimSpace(*expectedMsgID); expID != "" {
+		msgIDMatch = strings.TrimSpace(mdn.OriginalMessageID) == expID
+	}
 	sigOK := true
-	if partnerCert != nil {
+	if len(partnerCerts) > 0 {
 		sigOK = mdn.Signed && mdn.SignatureVerified && mdn.VerifyResult.TrustedByPartner
 	} else if *requireSigned {
-		sigOK = mdn.Signed && mdn.SignatureVerified
+		sigOK = mdn.Signed && mdn.SignatureVerified && *insecureAllowUntrusted
 	} else if mdn.Signed {
 		sigOK = mdn.SignatureVerified
 	}
-	valid := !as2.IsErrorDisposition(mdn.Disposition) && micMatch && sigOK
+	valid := !as2.IsErrorDisposition(mdn.Disposition) && micMatch && msgIDMatch && sigOK
 
 	if *jsonOut {
 		writeJSON(stdout, map[string]any{
@@ -781,12 +849,24 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
-	if *days < 0 {
-		fmt.Fprintln(stderr, "error: --days must be >= 0")
+	if *days <= 0 || *days > 36500 {
+		fmt.Fprintln(stderr, "error: --days must be between 1 and 36500")
 		return 2
 	}
+	cleanCert := filepath.Clean(*outCert)
+	cleanKey := filepath.Clean(*outKey)
+	if cleanCert == cleanKey {
+		fmt.Fprintln(stderr, "error: --out-cert and --out-key must be different paths")
+		return 2
+	}
+	if cfi, cerr := os.Stat(cleanCert); cerr == nil {
+		if kfi, kerr := os.Stat(cleanKey); kerr == nil && os.SameFile(cfi, kfi) {
+			fmt.Fprintln(stderr, "error: --out-cert and --out-key refer to the same file")
+			return 2
+		}
+	}
 	if !*force {
-		for _, p := range []string{*outCert, *outKey} {
+		for _, p := range []string{cleanCert, cleanKey} {
 			if _, err := os.Stat(p); err == nil {
 				fmt.Fprintf(stderr, "error: %s already exists (use --force to overwrite)\n", p)
 				return 1
@@ -802,12 +882,12 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "generate keypair: %v\n", err)
 		return 1
 	}
-	if err := os.WriteFile(*outCert, pair.CertPEM, 0644); err != nil {
-		fmt.Fprintf(stderr, "write cert %s: %v\n", *outCert, err)
+	if err := writeFileSafe(cleanCert, pair.CertPEM, 0644, *force); err != nil {
+		fmt.Fprintf(stderr, "write cert %s: %v\n", cleanCert, err)
 		return 1
 	}
-	if err := os.WriteFile(*outKey, pair.KeyPEM, 0600); err != nil {
-		fmt.Fprintf(stderr, "write key %s: %v\n", *outKey, err)
+	if err := writeFileSafe(cleanKey, pair.KeyPEM, 0600, *force); err != nil {
+		fmt.Fprintf(stderr, "write key %s: %v\n", cleanKey, err)
 		return 1
 	}
 
@@ -867,4 +947,45 @@ func cmdCertInfo(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "SHA-256:     %s\n", info.SHA256Fingerprint)
 	}
 	return 0
+}
+
+func writeFileSafe(path string, data []byte, mode os.FileMode, force bool) error {
+	if !force {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			return err
+		}
+		_, wErr := f.Write(data)
+		cErr := f.Close()
+		if wErr != nil {
+			_ = os.Remove(path)
+			return wErr
+		}
+		return cErr
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".as2send-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Chmod(path, mode)
 }

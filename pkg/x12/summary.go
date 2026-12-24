@@ -33,12 +33,15 @@ type ISAEnvelope struct {
 }
 
 type GSEnvelope struct {
-	FunctionalID  string `json:"functional_id"`
-	AppSender     string `json:"app_sender"`
-	AppReceiver   string `json:"app_receiver"`
-	Date          string `json:"date"`
-	ControlNumber string `json:"control_number"`
-	Version       string `json:"version"`
+	FunctionalID   string `json:"functional_id"`
+	AppSender      string `json:"app_sender"`
+	AppReceiver    string `json:"app_receiver"`
+	Date           string `json:"date"`
+	ControlNumber  string `json:"control_number"`
+	Version        string `json:"version"`
+	interchangeIdx int
+	hasWarning     bool
+	closed         bool
 }
 
 type TransactionSet struct {
@@ -47,6 +50,8 @@ type TransactionSet struct {
 	SegmentCount  int    `json:"segment_count"`
 	ReferenceID   string `json:"reference_id,omitempty"` // e.g. BEG03 PO#, BIG02 Invoice#, BSN02 Shipment#, AK102
 	groupIdx      int
+	hasWarning    bool
+	closed        bool
 }
 
 type Segment struct {
@@ -67,13 +72,27 @@ type Summary struct {
 	Warnings          []string         `json:"warnings,omitempty"`
 }
 
-// detectISADelimiters scans 16 occurrences of the ISA element separator starting at index 3
-// rather than hardcoding 106-byte offsets, handling ERPs that omit trailing space padding in ISA06/ISA08.
+func isDisallowedX12Delim(b byte) bool {
+	return b <= ' ' || b >= 0x7f || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isDisallowedSegTerm(b byte) bool {
+	if b == '\n' || b == '\r' {
+		return false
+	}
+	return isDisallowedX12Delim(b)
+}
+
+// detectISADelimiters validates ISA delimiter characters and field widths before accepting X12.
+// Supports ERPs that omit trailing space padding in ISA06/ISA08 while rejecting plain prose.
 func detectISADelimiters(trimmed []byte) (elemSep, repSep, compSep, segTerm byte, controlVersion string, ok bool) {
 	if len(trimmed) < 30 || !bytes.HasPrefix(trimmed, []byte("ISA")) {
 		return 0, 0, 0, 0, "", false
 	}
 	elemSep = trimmed[3]
+	if isDisallowedX12Delim(elemSep) {
+		return 0, 0, 0, 0, "", false
+	}
 	sepPositions := make([]int, 0, 16)
 	limit := len(trimmed)
 	if limit > 256 {
@@ -90,6 +109,19 @@ func detectISADelimiters(trimmed []byte) (elemSep, repSep, compSep, segTerm byte
 	if len(sepPositions) < 16 {
 		return 0, 0, 0, 0, "", false
 	}
+	fieldLen := func(fieldIdx int) int {
+		return sepPositions[fieldIdx] - sepPositions[fieldIdx-1] - 1
+	}
+	// Enforce X12 ISA field widths (allowing unpadded ISA02/04/06/08, exact widths for qualifiers/dates/controls).
+	if fieldLen(1) != 2 || fieldLen(2) < 1 || fieldLen(2) > 10 ||
+		fieldLen(3) != 2 || fieldLen(4) < 1 || fieldLen(4) > 10 ||
+		fieldLen(5) != 2 || fieldLen(6) < 1 || fieldLen(6) > 15 ||
+		fieldLen(7) != 2 || fieldLen(8) < 1 || fieldLen(8) > 15 ||
+		fieldLen(9) != 6 || fieldLen(10) != 4 ||
+		fieldLen(11) != 1 || fieldLen(12) != 5 ||
+		fieldLen(13) != 9 || fieldLen(14) != 1 || fieldLen(15) != 1 {
+		return 0, 0, 0, 0, "", false
+	}
 	// Element 11 sits between sepPositions[10] and sepPositions[11].
 	if sepPositions[11] > sepPositions[10]+1 {
 		repSep = trimmed[sepPositions[10]+1]
@@ -98,8 +130,8 @@ func detectISADelimiters(trimmed []byte) (elemSep, repSep, compSep, segTerm byte
 	if sepPositions[12] > sepPositions[11]+1 {
 		controlVersion = strings.TrimSpace(string(trimmed[sepPositions[11]+1 : sepPositions[12]]))
 	}
-	// In 00401 and earlier, ISA11 is the Interchange Control Standards ID ('U'), not a repetition separator.
-	if controlVersion != "" && controlVersion < "00402" && repSep == 'U' {
+	// In 00501 and earlier, ISA11 'U' is the legacy Interchange Control Standards ID, not a repetition separator.
+	if controlVersion != "" && controlVersion <= "00501" && repSep == 'U' {
 		repSep = 0
 	}
 	isa16Pos := sepPositions[15] + 1
@@ -108,6 +140,12 @@ func detectISADelimiters(trimmed []byte) (elemSep, repSep, compSep, segTerm byte
 	}
 	compSep = trimmed[isa16Pos]
 	segTerm = trimmed[isa16Pos+1]
+	if isDisallowedX12Delim(compSep) || isDisallowedSegTerm(segTerm) {
+		return 0, 0, 0, 0, "", false
+	}
+	if elemSep == compSep || elemSep == segTerm || compSep == segTerm {
+		return 0, 0, 0, 0, "", false
+	}
 	return elemSep, repSep, compSep, segTerm, controlVersion, true
 }
 
@@ -136,6 +174,10 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 
 	var activeTx *TransactionSet
 	var activeTxActualSegs int
+	activeGroupIdx := -1
+	activeGroupTxCount := 0
+	activeICIdx := -1
+	activeICGroupCount := 0
 
 	pos := 0
 	n := len(trimmed)
@@ -145,6 +187,12 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 		}
 		if pos >= n {
 			break
+		}
+		// Re-detect delimiters when a new ISA interchange begins after a previous IEA.
+		if activeICIdx == -1 && len(sum.Interchanges) > 0 && bytes.HasPrefix(trimmed[pos:], []byte("ISA")) {
+			if e2, r2, c2, s2, _, ok2 := detectISADelimiters(trimmed[pos:]); ok2 {
+				elemSep, repSep, compSep, segTerm = e2, r2, c2, s2
+			}
 		}
 		end := bytes.IndexByte(trimmed[pos:], segTerm)
 		var segBytes []byte
@@ -184,7 +232,7 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 			}
 			segID = strings.TrimSpace(string(idSlice))
 			switch segID {
-			case "ISA", "GS", "ST", "BEG", "BIG", "BSN", "AK1", "SE":
+			case "ISA", "GS", "ST", "BEG", "BIG", "BSN", "AK1", "SE", "GE", "IEA":
 				parts = splitByte(segBytes, elemSep)
 			default:
 				continue
@@ -211,25 +259,36 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 				sum.ISA = isa
 			}
 			sum.Interchanges = append(sum.Interchanges, isa)
+			activeICIdx = len(sum.Interchanges) - 1
+			activeICGroupCount = 0
 		case "GS":
 			g := GSEnvelope{
-				FunctionalID:  elemAt(parts, 1),
-				AppSender:     elemAt(parts, 2),
-				AppReceiver:   elemAt(parts, 3),
-				Date:          elemAt(parts, 4),
-				ControlNumber: elemAt(parts, 6),
-				Version:       elemAt(parts, 8),
+				FunctionalID:   elemAt(parts, 1),
+				AppSender:      elemAt(parts, 2),
+				AppReceiver:    elemAt(parts, 3),
+				Date:           elemAt(parts, 4),
+				ControlNumber:  strings.TrimSpace(elemAt(parts, 6)),
+				Version:        elemAt(parts, 8),
+				interchangeIdx: activeICIdx,
 			}
 			sum.Groups = append(sum.Groups, g)
+			activeGroupIdx = len(sum.Groups) - 1
+			activeGroupTxCount = 0
+			if activeICIdx >= 0 {
+				activeICGroupCount++
+			}
 		case "ST":
 			tx := TransactionSet{
 				SetID:         elemAt(parts, 1),
 				ControlNumber: strings.TrimSpace(elemAt(parts, 2)),
-				groupIdx:      len(sum.Groups) - 1,
+				groupIdx:      activeGroupIdx,
 			}
 			sum.Transactions = append(sum.Transactions, tx)
 			activeTx = &sum.Transactions[len(sum.Transactions)-1]
 			activeTxActualSegs = 1
+			if activeGroupIdx >= 0 {
+				activeGroupTxCount++
+			}
 		case "BEG":
 			if activeTx != nil && activeTx.ReferenceID == "" {
 				activeTx.ReferenceID = elemAt(parts, 3)
@@ -248,20 +307,85 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 			}
 		case "SE":
 			if activeTx != nil {
+				activeTx.closed = true
 				if cnt, err := strconv.Atoi(strings.TrimSpace(elemAt(parts, 1))); err == nil {
 					activeTx.SegmentCount = cnt
 					if cnt != activeTxActualSegs {
+						activeTx.hasWarning = true
 						sum.Warnings = append(sum.Warnings, fmt.Sprintf("ST %s SE01 count=%d actual=%d", activeTx.ControlNumber, cnt, activeTxActualSegs))
 					}
+				} else {
+					activeTx.hasWarning = true
+					sum.Warnings = append(sum.Warnings, fmt.Sprintf("ST %s invalid SE01 count %q", activeTx.ControlNumber, elemAt(parts, 1)))
 				}
 				seCtrl := strings.TrimSpace(elemAt(parts, 2))
 				if seCtrl != "" && activeTx.ControlNumber != "" && seCtrl != activeTx.ControlNumber {
+					activeTx.hasWarning = true
 					sum.Warnings = append(sum.Warnings, fmt.Sprintf("ST02 (%s) != SE02 (%s)", activeTx.ControlNumber, seCtrl))
 				}
 				activeTx = nil
 				activeTxActualSegs = 0
 			}
+		case "GE":
+			if activeTx != nil {
+				activeTx.hasWarning = true
+				sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed ST %s before GE", activeTx.ControlNumber))
+				activeTx = nil
+				activeTxActualSegs = 0
+			}
+			if activeGroupIdx >= 0 {
+				g := &sum.Groups[activeGroupIdx]
+				g.closed = true
+				if cnt, err := strconv.Atoi(strings.TrimSpace(elemAt(parts, 1))); err != nil || cnt != activeGroupTxCount {
+					g.hasWarning = true
+					sum.Warnings = append(sum.Warnings, fmt.Sprintf("GS %s GE01 count=%s actual=%d", g.ControlNumber, strings.TrimSpace(elemAt(parts, 1)), activeGroupTxCount))
+				}
+				geCtrl := strings.TrimSpace(elemAt(parts, 2))
+				if geCtrl != g.ControlNumber {
+					g.hasWarning = true
+					sum.Warnings = append(sum.Warnings, fmt.Sprintf("GS06 (%s) != GE02 (%s)", g.ControlNumber, geCtrl))
+				}
+				activeGroupIdx = -1
+				activeGroupTxCount = 0
+			}
+		case "IEA":
+			if activeTx != nil {
+				activeTx.hasWarning = true
+				sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed ST %s before IEA", activeTx.ControlNumber))
+				activeTx = nil
+				activeTxActualSegs = 0
+			}
+			if activeGroupIdx >= 0 {
+				sum.Groups[activeGroupIdx].hasWarning = true
+				sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed GS %s before IEA", sum.Groups[activeGroupIdx].ControlNumber))
+				activeGroupIdx = -1
+				activeGroupTxCount = 0
+			}
+			if activeICIdx >= 0 {
+				ic := sum.Interchanges[activeICIdx]
+				if cnt, err := strconv.Atoi(strings.TrimSpace(elemAt(parts, 1))); err != nil || cnt != activeICGroupCount {
+					sum.Warnings = append(sum.Warnings, fmt.Sprintf("ISA %s IEA01 count=%s actual=%d", ic.ControlNumber, strings.TrimSpace(elemAt(parts, 1)), activeICGroupCount))
+				}
+				ieaCtrl := strings.TrimSpace(elemAt(parts, 2))
+				if ieaCtrl != ic.ControlNumber {
+					sum.Warnings = append(sum.Warnings, fmt.Sprintf("ISA13 (%s) != IEA02 (%s)", ic.ControlNumber, ieaCtrl))
+				}
+				activeICIdx = -1
+				activeICGroupCount = 0
+			}
 		}
+	}
+
+	if activeTx != nil {
+		activeTx.hasWarning = true
+		sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed ST %s (missing SE)", activeTx.ControlNumber))
+	}
+	if activeGroupIdx >= 0 {
+		sum.Groups[activeGroupIdx].hasWarning = true
+		sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed GS %s (missing GE)", sum.Groups[activeGroupIdx].ControlNumber))
+	}
+	if activeICIdx >= 0 {
+		sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed ISA %s (missing IEA)", sum.Interchanges[activeICIdx].ControlNumber))
 	}
 
 	return sum, true
@@ -295,10 +419,11 @@ func elemAt(parts []string, idx int) string {
 
 func pad15(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 15 {
-		return s[:15]
+	runes := []rune(s)
+	if len(runes) >= 15 {
+		return string(runes[:15])
 	}
-	return s + strings.Repeat(" ", 15-len(s))
+	return s + strings.Repeat(" ", 15-len(runes))
 }
 
 func sanitizeX12Field(s string) string {
@@ -306,7 +431,7 @@ func sanitizeX12Field(s string) string {
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '*', '>', '~', '\r', '\n':
+		case '*', '>', '~', '^', '\r', '\n':
 			continue
 		default:
 			b.WriteByte(s[i])
@@ -316,60 +441,106 @@ func sanitizeX12Field(s string) string {
 }
 
 // Synthesize997 builds a clean ANSI X12 997 Functional Acknowledgment for a parsed Summary.
+// Returns "" when there are no groups or only functional acknowledgment (FA/997/999) groups.
 func Synthesize997(sum *Summary) string {
-	if sum == nil {
+	if sum == nil || len(sum.Groups) == 0 {
 		return ""
 	}
+	// Scope synthesis to the first interchange containing non-FA groups (ASC X12.22).
+	targetIC := -1
+	var ackGroups []struct {
+		idx int
+		g   GSEnvelope
+		txs []TransactionSet
+	}
+	for gi, g := range sum.Groups {
+		if targetIC >= 0 && g.interchangeIdx != targetIC {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(g.FunctionalID), "FA") {
+			continue
+		}
+		var groupTxs []TransactionSet
+		sawFA := false
+		for _, tx := range sum.Transactions {
+			if tx.groupIdx == gi {
+				setID := sanitizeX12Field(strings.TrimSpace(tx.SetID))
+				if setID == "997" || setID == "999" {
+					sawFA = true
+					continue
+				}
+				if setID != "" {
+					groupTxs = append(groupTxs, tx)
+				}
+			}
+		}
+		if sawFA && len(groupTxs) == 0 {
+			continue
+		}
+		if targetIC < 0 {
+			targetIC = g.interchangeIdx
+		}
+		ackGroups = append(ackGroups, struct {
+			idx int
+			g   GSEnvelope
+			txs []TransactionSet
+		}{idx: gi, g: g, txs: groupTxs})
+	}
+	if len(ackGroups) == 0 {
+		return ""
+	}
+
+	isa := sum.ISA
+	if targetIC >= 0 && targetIC < len(sum.Interchanges) {
+		isa = sum.Interchanges[targetIC]
+	}
+
 	now := time.Now().UTC()
 	d6 := now.Format("060102")
 	d8 := now.Format("20060102")
 	t4 := now.Format("1504")
 
-	senderQual := sanitizeX12Field(strings.TrimSpace(sum.ISA.ReceiverQual))
+	senderQual := sanitizeX12Field(strings.TrimSpace(isa.ReceiverQual))
 	if len(senderQual) != 2 {
 		senderQual = "ZZ"
 	}
-	receiverQual := sanitizeX12Field(strings.TrimSpace(sum.ISA.SenderQual))
+	receiverQual := sanitizeX12Field(strings.TrimSpace(isa.SenderQual))
 	if len(receiverQual) != 2 {
 		receiverQual = "ZZ"
 	}
-	ctrlNum := sanitizeX12Field(strings.TrimSpace(sum.ISA.ControlNumber))
+	ctrlNum := sanitizeX12Field(strings.TrimSpace(isa.ControlNumber))
 	if len(ctrlNum) < 9 {
 		ctrlNum = strings.Repeat("0", 9-len(ctrlNum)) + ctrlNum
 	} else if len(ctrlNum) > 9 {
 		ctrlNum = ctrlNum[:9]
 	}
-	ver := sanitizeX12Field(strings.TrimSpace(sum.ISA.ControlVersion))
+	ver := sanitizeX12Field(strings.TrimSpace(isa.ControlVersion))
 	if len(ver) != 5 {
 		ver = "00501"
 	}
 	repSep := "^"
-	if ver <= "00401" {
+	if ver <= "00501" {
 		repSep = "U"
 	}
-	usage := sanitizeX12Field(strings.TrimSpace(sum.ISA.UsageIndicator))
+	usage := sanitizeX12Field(strings.TrimSpace(isa.UsageIndicator))
 	if len(usage) != 1 {
 		usage = "P"
 	}
 
-	isaSenderID := sanitizeX12Field(sum.ISA.ReceiverID)
-	isaReceiverID := sanitizeX12Field(sum.ISA.SenderID)
-
-	groups := sum.Groups
-	if len(groups) == 0 {
-		groups = []GSEnvelope{{}}
-	}
+	isaSenderID := sanitizeX12Field(isa.ReceiverID)
+	isaReceiverID := sanitizeX12Field(isa.SenderID)
 
 	var segs []string
 	segs = append(segs, fmt.Sprintf("ISA*00*          *00*          *%s*%s*%s*%s*%s*%s*%s*%s*%s*0*%s*>",
 		senderQual, pad15(isaSenderID), receiverQual, pad15(isaReceiverID), d6, t4, repSep, ver, ctrlNum, usage))
 
 	stSeq := 0
-	for gi, g := range groups {
-		gsSender := sanitizeX12Field(strings.TrimSpace(sum.ISA.ReceiverID))
-		gsReceiver := sanitizeX12Field(strings.TrimSpace(sum.ISA.SenderID))
+	for i, ag := range ackGroups {
+		g := ag.g
+		gsSender := sanitizeX12Field(strings.TrimSpace(isa.ReceiverID))
+		gsReceiver := sanitizeX12Field(strings.TrimSpace(isa.SenderID))
 		funcID := "PO"
-		gsCtrl := fmt.Sprintf("%d", gi+1)
+		gsCtrl := fmt.Sprintf("%d", i+1)
 		gsVer := "005010"
 		if v := sanitizeX12Field(strings.TrimSpace(g.AppReceiver)); v != "" {
 			gsSender = v
@@ -384,16 +555,11 @@ func Synthesize997(sum *Summary) string {
 			gsCtrl = v
 		}
 		if v := sanitizeX12Field(strings.TrimSpace(g.Version)); v != "" {
-			gsVer = v
-		}
-
-		var groupTxs []TransactionSet
-		for _, tx := range sum.Transactions {
-			if len(sum.Groups) == 0 || tx.groupIdx == gi || (tx.groupIdx < 0 && gi == 0) {
-				if sanitizeX12Field(strings.TrimSpace(tx.SetID)) != "" {
-					groupTxs = append(groupTxs, tx)
-				}
+			// Strip HIPAA/TR3 implementation guide suffixes (e.g., 005010X222A1 -> 005010).
+			if len(v) > 6 {
+				v = v[:6]
 			}
+			gsVer = v
 		}
 
 		segs = append(segs, fmt.Sprintf("GS*FA*%s*%s*%s*%s*%s*X*%s", gsSender, gsReceiver, d8, t4, gsCtrl, gsVer))
@@ -402,25 +568,34 @@ func Synthesize997(sum *Summary) string {
 		stStartIdx := len(segs)
 		segs = append(segs, fmt.Sprintf("ST*997*%s", stCtrl))
 		segs = append(segs, fmt.Sprintf("AK1*%s*%s", funcID, gsCtrl))
-		for _, tx := range groupTxs {
+		accepted := 0
+		for _, tx := range ag.txs {
 			setID := sanitizeX12Field(strings.TrimSpace(tx.SetID))
 			ctrl := sanitizeX12Field(strings.TrimSpace(tx.ControlNumber))
 			if ctrl == "" {
 				ctrl = "0001"
 			}
 			segs = append(segs, fmt.Sprintf("AK2*%s*%s", setID, ctrl))
-			segs = append(segs, "AK5*A")
+			if tx.hasWarning || !tx.closed {
+				segs = append(segs, "AK5*R")
+			} else {
+				accepted++
+				segs = append(segs, "AK5*A")
+			}
 		}
-		txCount := len(groupTxs)
-		if txCount == 0 {
-			segs = append(segs, "AK9*R*0*0*0")
-		} else {
-			segs = append(segs, fmt.Sprintf("AK9*A*%d*%d*%d", txCount, txCount, txCount))
+		txCount := len(ag.txs)
+		ak9Code := "A"
+		switch {
+		case txCount == 0 || g.hasWarning || accepted == 0:
+			ak9Code = "R"
+		case accepted < txCount:
+			ak9Code = "P"
 		}
+		segs = append(segs, fmt.Sprintf("AK9*%s*%d*%d*%d", ak9Code, txCount, txCount, accepted))
 		stSegCount := (len(segs) - stStartIdx) + 1 // ST through SE inclusive
 		segs = append(segs, fmt.Sprintf("SE*%d*%s", stSegCount, stCtrl))
 		segs = append(segs, fmt.Sprintf("GE*1*%s", gsCtrl))
 	}
-	segs = append(segs, fmt.Sprintf("IEA*%d*%s", len(groups), ctrlNum))
+	segs = append(segs, fmt.Sprintf("IEA*%d*%s", len(ackGroups), ctrlNum))
 	return strings.Join(segs, "~\r\n") + "~\r\n"
 }

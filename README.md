@@ -108,7 +108,7 @@ AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/c
 
 ## Protocol Reference & Troubleshooting Guides (`as2hook.dev`)
 
-- [AWS Transfer Family AS2 Alternative ($39/mo vs $216/mo Idle)](https://as2hook.dev/guides/aws-transfer-family-as2-alternative)
+- [AWS Transfer Family AS2 Alternative ($49/mo vs $216/mo Idle)](https://as2hook.dev/guides/aws-transfer-family-as2-alternative)
 - [Walmart GEM AS2 Setup Guide](https://as2hook.dev/guides/walmart-gem-as2-setup)
 - [Amazon Vendor Central & 3PL AS2 Webhooks](https://as2hook.dev/guides/amazon-vendor-central-3pl-as2-webhooks)
 - [Pharma DSCSA AS2 & EPCIS Transport](https://as2hook.dev/guides/dscsa-pharma-as2-epcis)
@@ -124,7 +124,7 @@ AS2HOOK_E2E_HOST=https://as2hook.dev go test -v -run TestConformanceLive ./pkg/c
 | Best for | Local MIC/CRLF debugging, MDN signature checks, keygen & CI conformance tests | Always-on production AS2 receiving stations, partner routing, WORM archives & outbound AS2 |
 | Inbound HTTPS / Sync & Async MDN | One-shot test runs via `loopback` / `send` | Managed multi-station HTTPS termination, sync & async signed MDNs, WORM `.tar.zst` custody |
 | Outbound Static IP & Cert Rotation | Local `keygen` / `send` | Managed dual-key overlap rotation, expiry webhook alerts & Static IPv4 egress (`Growth` / `Compliance`) |
-| Pricing | `$0` (MIT open source) | Free 2h Loopback Sandbox; `$39/mo` (`$390/yr`) Starter, `$99/mo` Growth (+ Static IPv4), `$249/mo` Compliance, `+$29/mo` Connected EDI Suite (14-day money-back guarantee) |
+| Pricing | `$0` (MIT open source) | Free 2h Loopback Sandbox; `$49/mo` Starter, `$129/mo` Growth (+ Static IPv4), `$299/mo` Compliance (14-day money-back guarantee) |
 
 ## Go Library Usage
 

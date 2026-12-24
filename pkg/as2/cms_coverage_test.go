@@ -898,9 +898,9 @@ func TestSignedAttributesAndMultiRecipientCoverage(t *testing.T) {
 	desPT := append([]byte("DES-CBC!"), bytes.Repeat([]byte{8}, 8)...)
 	desCT := make([]byte, len(desPT))
 	cipher.NewCBCEncrypter(desBlk, desIV).CryptBlocks(desCT, desPT)
-	gotDES, err := decryptCMSSymmetric(oidEncryptionDESCBC, 8, asn1.RawValue{FullBytes: mustMarshal(t, desIV)}, desKey, desCT, nil, nil)
-	if err != nil || string(gotDES) != "DES-CBC!" {
-		t.Fatalf("DES-CBC decryptCMSSymmetric failed: %q err=%v", gotDES, err)
+	_, err = decryptCMSSymmetric(oidEncryptionDESCBC, 8, asn1.RawValue{FullBytes: mustMarshal(t, desIV)}, desKey, desCT, nil, nil)
+	if err == nil {
+		t.Fatalf("expected 56-bit DES-CBC decryptCMSSymmetric to be rejected")
 	}
 	aes192Key := bytes.Repeat([]byte{0x77}, 24)
 	aes192IV := bytes.Repeat([]byte{0x88}, 16)
