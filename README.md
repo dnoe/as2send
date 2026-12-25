@@ -153,3 +153,27 @@ go test -run=^$ -bench=. ./...
 ---
 
 Built by Dan Noé ([isomerica.net](https://isomerica.net)) as the open-source companion CLI to [as2hook.dev](https://as2hook.dev).
+
+## MCP Server (stdio) & GitHub Action
+
+Run `as2send` offline as a JSON-RPC 2.0 stdio MCP server (`as2_inspect_cert`, `as2_explain_disposition`, `as2_conformance`):
+
+```json
+{
+  "mcpServers": {
+    "as2send": {
+      "command": "as2send",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Or inspect partner certificates / X12 payloads in CI with the composite GitHub Action:
+
+```yaml
+- uses: dnoe/as2send@main
+  with:
+    mode: cert-info
+    files: "certs/*.pem"
+```

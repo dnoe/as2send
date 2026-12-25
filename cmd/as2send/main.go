@@ -65,6 +65,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdKeygen(args[1:], stdout, stderr)
 	case "cert-info":
 		return cmdCertInfo(args[1:], stdin, stdout, stderr)
+	case "mcp":
+		return cmdMCP(stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		v, c := version, commit
 		if v == "0.1.0" && c == "dev" {
@@ -101,6 +103,7 @@ Usage:
   as2send x12        <file | -> [--json]
   as2send keygen     [--cn as2-station] [--days 365] [--out-cert as2.pem] [--out-key as2.key] [--force] [--json]
   as2send cert-info  <cert.pem | -> [--json]
+  as2send mcp
   as2send version`)
 }
 

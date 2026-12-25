@@ -1,0 +1,241 @@
+name: "AS2 Cert & X12 Checker (as2send)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline RFC 4130 AS2 certificate inspection and X12 payload check GitHub Action."
+
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  files:
+    description: "Newline- or space-separated certificate PEM or X12 file paths, directories, or globs to check."
+    required: true
+  mode:
+    description: "Subcommand to run against each file: `cert-info` or `x12`."
+    required: false
+    default: "cert-info"
+  extra-args:
+    description: "Additional CLI flags passed to `as2send`."
+    required: false
+    default: ""
+  version:
+    description: "Release version tag (e.g. `v0.1.0`), `latest`, or `source` to build from the action repository."
+    required: false
+    default: "latest"
+
+outputs:
+  checked:
+    description: "Total number of files checked."
+    value: ${{ steps.lint.outputs.checked }}
+  failed:
+    description: "Number of files that failed inspection."
+    value: ${{ steps.lint.outputs.failed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve as2send binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        REPO="dnoe/as2send"
+        BIN_NAME="as2send"
+        BIN_DIR="${RUNNER_TEMP:-/tmp}/${BIN_NAME}-bin"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        mkdir -p "$BIN_DIR"
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          (cd "$ACTION_PATH" && go build -o "$BIN_DIR/$BIN_NAME" "./cmd/$BIN_NAME")
+          chmod +x "$BIN_DIR/$BIN_NAME"
+          echo "bin=$BIN_DIR/$BIN_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=source" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        EXT="tar.gz"
+        case "$OS" in
+          linux|darwin) ;;
+          mingw*|msys*|cygwin*|windows*)
+            OS="windows"
+            EXT="zip"
+            BIN_NAME="as2send.exe"
+            ;;
+          *) echo "::error::Unsupported OS: $OS"; exit 1 ;;
+        esac
+
+        RAW_ARCH="$(uname -m)"
+        case "$RAW_ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported architecture: $RAW_ARCH"; exit 1 ;;
+        esac
+
+        if [ "$INPUT_VERSION" = "latest" ] || [ -z "$INPUT_VERSION" ]; then
+          FINAL_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+          TAG="${FINAL_URL##*/}"
+          if [ -z "$TAG" ] || [ "$TAG" = "latest" ] || [ "$TAG" = "releases" ]; then
+            echo "::error::Failed to resolve latest release tag for ${REPO} (resolved URL: ${FINAL_URL})"
+            exit 1
+          fi
+        else
+          TAG="v${INPUT_VERSION#v}"
+        fi
+
+        VER="${TAG#v}"
+        ASSET="${BIN_NAME%.exe}_${VER}_${OS}_${ARCH}.${EXT}"
+        BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+        if ! curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"; then
+          ASSET="${BIN_NAME%.exe}_${TAG}_${OS}_${ARCH}.${EXT}"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+        fi
+
+        CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
+        if ! curl -fsSL "${BASE_URL}/checksums.txt" -o "$CHECKSUMS_FILE"; then
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$CHECKSUMS_FILE"
+        fi
+
+        EXPECTED_SHA="$(awk -v f="$ASSET" '{name=$2; sub(/^\*/, "", name); sub(/^.*\//, "", name); if (name == f) {print $1; exit}}' "$CHECKSUMS_FILE")"
+        if [ -z "$EXPECTED_SHA" ]; then
+          echo "::error::Checksum entry for ${ASSET} not found in release checksums"
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        fi
+        if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+          echo "::error::SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+          exit 1
+        fi
+
+        if [ "$EXT" = "zip" ]; then
+          python3 -m zipfile -e "${TMP_DIR}/${ASSET}" "$BIN_DIR"
+        else
+          tar -xzf "${TMP_DIR}/${ASSET}" -C "$BIN_DIR"
+        fi
+        if [ ! -f "${BIN_DIR}/${BIN_NAME}" ]; then
+          FOUND_BIN="$(find "$BIN_DIR" -type f -name "$BIN_NAME" | head -n 1)"
+          mv "$FOUND_BIN" "${BIN_DIR}/${BIN_NAME}"
+        fi
+        chmod +x "${BIN_DIR}/${BIN_NAME}" || true
+        echo "bin=$BIN_DIR/$BIN_NAME" >> "$GITHUB_OUTPUT"
+        echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+
+    - name: Run as2send offline check
+      id: lint
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin }}
+        BIN_VERSION: ${{ steps.install.outputs.version }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        from __future__ import annotations
+        import glob, json, os, shlex, subprocess, sys
+
+        def esc_data(s: str) -> str:
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        def esc_prop(s: str) -> str:
+            return esc_data(s).replace(":", "%3A").replace(",", "%2C")
+
+        def md_cell(s: str) -> str:
+            return s.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+
+        mode = (os.environ.get("INPUT_MODE") or "cert-info").strip()
+        if mode not in ("cert-info", "x12"):
+            print(f"::error::Unsupported mode {mode!r}; expected 'cert-info' or 'x12'")
+            sys.exit(1)
+
+        tokens: list[str] = []
+        for line in os.environ.get("INPUT_FILES", "").splitlines():
+            line = line.strip()
+            if line:
+                tokens.extend(shlex.split(line))
+
+        seen: set[str] = set()
+        targets: list[str] = []
+        for tok in tokens:
+            hits = sorted(glob.glob(tok, recursive=True)) or ([tok] if os.path.exists(tok) else [])
+            if not hits:
+                print(f"::error::No files matched pattern: {esc_data(tok)}")
+                sys.exit(1)
+            for h in hits:
+                if os.path.isdir(h):
+                    for root, dirs, files in os.walk(h):
+                        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                        for fn in sorted(files):
+                            if not fn.startswith("."):
+                                p = os.path.join(root, fn)
+                                if p not in seen:
+                                    seen.add(p)
+                                    targets.append(p)
+                elif os.path.isfile(h) and h not in seen:
+                    seen.add(h)
+                    targets.append(h)
+
+        bin_path = os.environ["BIN_PATH"]
+        bin_version = os.environ.get("BIN_VERSION", "")
+        extra_args = shlex.split(os.environ.get("INPUT_EXTRA_ARGS", ""))
+        checked = 0
+        failed = 0
+        rows: list[tuple[str, str, str]] = []
+
+        for path in targets:
+            checked += 1
+            proc = subprocess.run([bin_path, mode, path, "--json", *extra_args], capture_output=True, text=True)
+            detail = "OK"
+            if proc.stdout.strip():
+                try:
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict) and mode == "cert-info":
+                        cn = data.get("common_name") or data.get("subject") or ""
+                        exp = data.get("not_after") or ""
+                        detail = f"CN={cn} exp={exp}".strip()
+                except json.JSONDecodeError:
+                    pass
+            if proc.returncode != 0:
+                failed += 1
+                msg = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                print(f"::error file={esc_prop(path)}::{esc_data(msg)}")
+                rows.append((path, "FAIL", msg))
+            else:
+                rows.append((path, "PASS", detail))
+
+        if gh_out := os.environ.get("GITHUB_OUTPUT"):
+            with open(gh_out, "a", encoding="utf-8") as fh:
+                fh.write(f"checked={checked}\nfailed={failed}\n")
+
+        lines = [
+            f"### as2send `{mode}` offline check ({bin_version})",
+            "",
+            f"Checked **{checked}** file(s) — **{checked - failed}** passed, **{failed}** failed.",
+            "",
+            "| File | Status | Details |",
+            "| --- | --- | --- |",
+        ]
+        for path, status, detail in rows:
+            icon = "✅ PASS" if status == "PASS" else "❌ FAIL"
+            lines.append(f"| `{md_cell(path)}` | {icon} | {md_cell(detail)} |")
+        lines.extend([
+            "",
+            "<sub>Checked 100% offline with [dnoe/as2send](https://github.com/dnoe/as2send) · Managed RFC 4130 AS2 stations & MDNs: [as2hook.dev](https://as2hook.dev)</sub>",
+            "",
+        ])
+        summary = "\n".join(lines)
+        if gh_sum := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(gh_sum, "a", encoding="utf-8") as fh:
+                fh.write(summary)
+        else:
+            print(summary)
+        sys.exit(1 if failed > 0 else 0)
+        PY
