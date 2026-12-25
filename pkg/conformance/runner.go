@@ -446,7 +446,7 @@ func verifyWireMDN(hdrs http.Header, mdn *as2.ParsedMDN, expectedAS2From, msgID,
 			return fmt.Errorf("MDN AS2-From header %q does not match %q", mdnFrom, expectedAS2From)
 		}
 	}
-	if mdn.OriginalMessageID != "" && !strings.EqualFold(strings.TrimSpace(mdn.OriginalMessageID), msgID) {
+	if !strings.EqualFold(strings.TrimSpace(mdn.OriginalMessageID), msgID) {
 		return fmt.Errorf("MDN Original-Message-ID %q != sent %q", mdn.OriginalMessageID, msgID)
 	}
 	if isErr := as2.IsErrorDisposition(mdn.Disposition); isErr != exp.IsErrorDisposition {

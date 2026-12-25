@@ -3,6 +3,8 @@ package as2
 import (
 	"net/http"
 	"testing"
+
+	"github.com/dnoe/as2send/internal/certs"
 )
 
 func FuzzExtractMultipartParts(f *testing.F) {
@@ -33,7 +35,12 @@ func FuzzBerToDER(f *testing.F) {
 }
 
 func FuzzProcessInbound(f *testing.F) {
+	station, err := certs.GenerateRSACertPair("fuzz-station.example", 365)
+	if err != nil {
+		f.Fatalf("GenerateRSACertPair: %v", err)
+	}
 	f.Add("PRT", "ST", "<1@ex>", `multipart/signed; boundary="b"`, []byte("--b\r\nContent-Type: text/plain\r\n\r\nISA\r\n--b\r\nContent-Type: application/pkcs7-signature\r\n\r\nMA==\r\n--b--\r\n"))
+	f.Add("PRT", "ST", "<2@ex>", `application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`, []byte{0x30, 0x05, 0x06, 0x03, 0x2a, 0x01, 0x01})
 	f.Fuzz(func(t *testing.T, from, to, msgID, ct string, body []byte) {
 		if len(body) > 65536 {
 			return
@@ -47,6 +54,8 @@ func FuzzProcessInbound(f *testing.F) {
 		_, _ = ProcessInbound(InboundRequest{
 			Headers:      hdrs,
 			RawBody:      body,
+			StationCert:  station.Cert,
+			StationKey:   station.Key,
 			LoopbackMode: true,
 		})
 	})

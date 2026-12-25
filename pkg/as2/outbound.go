@@ -309,7 +309,7 @@ func wrapCompressedMIME(innerMIME []byte) ([]byte, string, error) {
 func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions) (*OutboundResult, error) {
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = nil
+		tr.Proxy = http.ProxyFromEnvironment
 		client = &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: tr,

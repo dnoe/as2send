@@ -7,7 +7,21 @@ import (
 	"testing"
 
 	"github.com/dnoe/as2send/internal/certs"
+	"github.com/dnoe/as2send/pkg/as2"
 )
+
+func TestVerifyWireMDNRejectsEmptyOriginalMessageID(t *testing.T) {
+	mdn := &as2.ParsedMDN{
+		Disposition:       "automatic-action/MDN-sent-automatically; processed",
+		OriginalMessageID: "",
+	}
+	err := verifyWireMDN(http.Header{}, mdn, "", "<sent-1@example>", "mic, sha-256", ExpectedOutput{
+		MDNSigned: false,
+	})
+	if err == nil {
+		t.Fatal("expected verifyWireMDN to reject empty Original-Message-ID")
+	}
+}
 
 func TestResolveSameOriginURLAndRedirectRefusal(t *testing.T) {
 	got, err := ResolveSameOriginURL("https://as2hook.dev", "/loop/LOOP-123")
