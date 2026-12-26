@@ -326,7 +326,7 @@ func TestCLIValidationAndErrorPaths(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{
-		"send", "--url", asyncSrv.URL, "--to", "ASYNC", "--encrypt=false", "--async-mdn-url", "https://cb.example/mdn",
+		"send", "--url", asyncSrv.URL, "--to", "ASYNC", "--encrypt=false", "--unsigned-mdn", "--async-mdn-url", "https://cb.example/mdn",
 	}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("async send exit=%d stderr=%s", code, errBuf.String())
 	}
@@ -656,7 +656,7 @@ func TestNIT626VerifyMDNAndOutboundExitCodes(t *testing.T) {
 	savedCorrupt := filepath.Join(dir, "corrupt_mdn.txt")
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"send", "--url", badSRV.URL, "--to", "ST", "--encrypt=false", "--save-mdn", savedCorrupt, "--json"}, nil, &out, &errBuf); code != 1 {
+	if code := run([]string{"send", "--url", badSRV.URL, "--to", "ST", "--encrypt=false", "--unsigned-mdn", "--save-mdn", savedCorrupt, "--json"}, nil, &out, &errBuf); code != 1 {
 		t.Fatalf("expected exit 1 on unparseable MDN, got %d", code)
 	}
 	if b, err := os.ReadFile(savedCorrupt); err != nil || !strings.Contains(string(b), "corrupt-unparseable-mdn") {

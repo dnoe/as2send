@@ -16,29 +16,30 @@ import (
 )
 
 type OutboundOptions struct {
-	TargetURL            string
-	AS2From              string
-	AS2To                string
-	MessageID            string
-	Subject              string
-	Payload              []byte
-	PayloadContentType   string
-	PayloadFilename      string
-	Sign                 bool
-	HashAlg              string
-	Encrypt              bool
-	CipherAlg            CipherAlg
-	Compress             bool
-	CompressAfterSign    bool
-	RequestSignedMDN     bool
-	SuppressMDN          bool   // When true, omits Disposition-Notification-To (no MDN requested).
-	MDNNotificationTo    string // Optional RFC 2822/3798 addr-spec for Disposition-Notification-To.
-	AsyncMDNURL          string
-	SenderCert           *x509.Certificate
-	SenderKey            crypto.PrivateKey
-	PartnerCert          *x509.Certificate
-	PartnerSecondaryCert *x509.Certificate
-	InjectBareLF         bool // Diagnostic test flag: injects bare LF into signed Part 1
+	TargetURL               string
+	AS2From                 string
+	AS2To                   string
+	MessageID               string
+	Subject                 string
+	Payload                 []byte
+	PayloadContentType      string
+	PayloadFilename         string
+	Sign                    bool
+	HashAlg                 string
+	Encrypt                 bool
+	CipherAlg               CipherAlg
+	Compress                bool
+	CompressAfterSign       bool
+	RequestSignedMDN        bool
+	SuppressMDN             bool   // When true, omits Disposition-Notification-To (no MDN requested).
+	MDNNotificationTo       string // Optional RFC 2822/3798 addr-spec for Disposition-Notification-To.
+	AsyncMDNURL             string
+	SenderCert              *x509.Certificate
+	SenderKey               crypto.PrivateKey
+	PartnerCert             *x509.Certificate
+	PartnerSecondaryCert    *x509.Certificate
+	InjectBareLF            bool // Diagnostic test flag: injects bare LF into signed Part 1
+	AllowUntrustedMDNSigner bool // Diagnostic CLI-only flag: accept self-signed/unpinned MDN signers
 }
 
 type OutboundResult struct {
@@ -307,6 +308,9 @@ func wrapCompressedMIME(innerMIME []byte) ([]byte, string, error) {
 
 // SendOutbound builds and transmits an AS2 message over HTTP(S) and parses/verifies the returned MDN.
 func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions) (*OutboundResult, error) {
+	if opts.RequestSignedMDN && !opts.SuppressMDN && opts.PartnerCert == nil && opts.PartnerSecondaryCert == nil && !opts.AllowUntrustedMDNSigner {
+		return nil, fmt.Errorf("partner certificate required when RequestSignedMDN is true")
+	}
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = http.ProxyFromEnvironment
@@ -391,7 +395,7 @@ func SendOutbound(ctx context.Context, client *http.Client, opts OutboundOptions
 			out.FailureReason = fmt.Sprintf("partner returned negative MDN: %s", mdn.Disposition)
 		case strings.TrimSpace(mdn.OriginalMessageID) == "" || strings.TrimSpace(mdn.OriginalMessageID) != msgID:
 			out.FailureReason = fmt.Sprintf("MDN Original-Message-ID %q does not match sent %q", mdn.OriginalMessageID, msgID)
-		case opts.RequestSignedMDN && (!mdn.Signed || !mdn.SignatureVerified || (opts.PartnerCert != nil && !mdn.VerifyResult.TrustedByPartner)):
+		case opts.RequestSignedMDN && (!mdn.Signed || !mdn.SignatureVerified || (!opts.AllowUntrustedMDNSigner && !mdn.VerifyResult.TrustedByPartner)):
 			out.FailureReason = "partner MDN signature missing or unverified"
 		case micRequired && !out.MICMatched:
 			out.FailureReason = fmt.Sprintf("MDN Received-Content-MIC %q does not match computed %q", mdn.ReceivedMIC, computedMIC)

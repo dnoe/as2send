@@ -3,9 +3,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
+	"time"
+
+	"github.com/dnoe/as2send/pkg/conformance"
 )
 
 const maxMCPLineBytes = 8 * 1024 * 1024
@@ -63,10 +67,13 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "as2_conformance",
-			"description": "Run built-in offline RFC 4130 AS2 conformance tests.",
+			"description": "Run built-in offline RFC 4130 AS2 conformance tests in-process (or against an explicit remote host if specified).",
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
+				"type": "object",
+				"properties": map[string]any{
+					"host":   map[string]any{"type": "string", "description": "Optional remote loopback host URL. Omit to run 100% offline in-process."},
+					"filter": map[string]any{"type": "string", "description": "Optional regex matching conformance vector IDs to run."},
+				},
 			},
 		},
 	}
@@ -98,6 +105,8 @@ func handleMCPToolCall(rawParams json.RawMessage) map[string]any {
 		Arguments struct {
 			PEM         string `json:"pem"`
 			Disposition string `json:"disposition"`
+			Host        string `json:"host"`
+			Filter      string `json:"filter"`
 		} `json:"arguments"`
 	}
 	if err := json.Unmarshal(rawParams, &p); err != nil {
@@ -116,11 +125,28 @@ func handleMCPToolCall(rawParams json.RawMessage) map[string]any {
 	case "as2_explain_disposition":
 		return mcpTextResult(explainAS2Disposition(p.Arguments.Disposition), false)
 	case "as2_conformance":
-		rc = cmdConformance([]string{"--json"}, &out, &errBuf)
-		if rc != 0 && strings.Contains(errBuf.String(), "flag provided but not defined") {
-			out.Reset()
-			errBuf.Reset()
-			rc = cmdConformance(nil, &out, &errBuf)
+		host := strings.TrimSpace(p.Arguments.Host)
+		filter := strings.TrimSpace(p.Arguments.Filter)
+		if host != "" {
+			args := []string{"--json", "--host", host}
+			if filter != "" {
+				args = append(args, "--filter", filter)
+			}
+			rc = cmdConformance(args, &out, &errBuf)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			rep, err := conformance.RunInProcess(ctx, conformance.Config{
+				Filter:  filter,
+				Timeout: 60 * time.Second,
+			})
+			if err != nil {
+				return mcpTextResult("conformance suite error: "+err.Error(), true)
+			}
+			writeJSON(&out, rep)
+			if rep.Failed > 0 {
+				rc = 1
+			}
 		}
 	default:
 		return mcpTextResult("unknown tool: "+p.Name, true)

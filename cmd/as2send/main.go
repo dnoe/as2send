@@ -190,6 +190,7 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	compress := fs.Bool("compress", false, "RFC 3274 zlib compress payload")
 	compressAfter := fs.Bool("compress-after-sign", false, "Compress after signing instead of before signing")
 	unsignedMDN := fs.Bool("unsigned-mdn", false, "Request unsigned MDN instead of signed MDN")
+	allowUntrustedMDNSigner := fs.Bool("insecure-allow-untrusted-mdn-signer", false, "Diagnostic only: accept signed MDNs without a pinned --partner-cert")
 	asyncMDNURL := fs.String("async-mdn-url", "", "Optional Receipt-Delivery-Option async MDN URL")
 	injectLF := fs.Bool("inject-lf", false, "Intentionally inject bare LF after signing (CRLF diagnostic test)")
 	timeout := fs.Duration("timeout", 30*time.Second, "HTTP request timeout")
@@ -246,6 +247,9 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	} else if *encrypt {
 		fmt.Fprintln(stderr, "error: --partner-cert is required when --encrypt=true")
 		return 2
+	} else if !*unsignedMDN && !*allowUntrustedMDNSigner {
+		fmt.Fprintln(stderr, "error: --partner-cert is required when requesting a signed MDN (pass --unsigned-mdn or --insecure-allow-untrusted-mdn-signer to override)")
+		return 2
 	}
 
 	payload := []byte(builtInSample850)
@@ -286,24 +290,25 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		},
 	}
 	res, err := as2.SendOutbound(ctx, client, as2.OutboundOptions{
-		TargetURL:          *targetURL,
-		AS2From:            *as2From,
-		AS2To:              *as2To,
-		Payload:            payload,
-		PayloadContentType: *contentType,
-		PayloadFilename:    filename,
-		Sign:               *sign,
-		HashAlg:            *hashAlg,
-		Encrypt:            *encrypt,
-		CipherAlg:          cipherAlg,
-		Compress:           *compress,
-		CompressAfterSign:  *compressAfter,
-		RequestSignedMDN:   !*unsignedMDN,
-		AsyncMDNURL:        *asyncMDNURL,
-		SenderCert:         senderCert,
-		SenderKey:          senderKey,
-		PartnerCert:        partnerCert,
-		InjectBareLF:       *injectLF,
+		TargetURL:               *targetURL,
+		AS2From:                 *as2From,
+		AS2To:                   *as2To,
+		Payload:                 payload,
+		PayloadContentType:      *contentType,
+		PayloadFilename:         filename,
+		Sign:                    *sign,
+		HashAlg:                 *hashAlg,
+		Encrypt:                 *encrypt,
+		CipherAlg:               cipherAlg,
+		Compress:                *compress,
+		CompressAfterSign:       *compressAfter,
+		RequestSignedMDN:        !*unsignedMDN,
+		AllowUntrustedMDNSigner: *allowUntrustedMDNSigner,
+		AsyncMDNURL:             *asyncMDNURL,
+		SenderCert:              senderCert,
+		SenderKey:               senderKey,
+		PartnerCert:             partnerCert,
+		InjectBareLF:            *injectLF,
 	})
 	if *saveMDN != "" && res != nil && len(res.RawMDNBody) > 0 {
 		var buf bytes.Buffer

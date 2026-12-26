@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,5 +65,76 @@ func TestCLI_MCP(t *testing.T) {
 	}
 	if !strings.Contains(lines[4], `"isError":false`) || !strings.Contains(lines[4], "integrity-check-failed") {
 		t.Fatalf("as2_explain_disposition failed: %s", lines[4])
+	}
+}
+
+type forbiddenRoundTripper struct {
+	t *testing.T
+}
+
+func (f forbiddenRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.t.Errorf("unexpected outbound network request attempted: %s %s", r.Method, r.URL.String())
+	return nil, errors.New("external network dialing forbidden in offline MCP test")
+}
+
+func TestCLI_MCP_ConformanceOfflineZeroNetwork(t *testing.T) {
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = forbiddenRoundTripper{t: t}
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      42,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "as2_conformance",
+			"arguments": map[string]any{},
+		},
+	}
+	b, _ := json.Marshal(req)
+	var out, errBuf bytes.Buffer
+	if rc := run([]string{"mcp"}, bytes.NewReader(append(b, '\n')), &out, &errBuf); rc != 0 {
+		t.Fatalf("mcp exit=%d stderr=%s", rc, errBuf.String())
+	}
+
+	var resp struct {
+		Result struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode MCP response: %v (raw=%s)", err, out.String())
+	}
+	if resp.Result.IsError {
+		t.Fatalf("expected offline as2_conformance to succeed, got error: %s", out.String())
+	}
+	if len(resp.Result.Content) == 0 {
+		t.Fatalf("empty MCP content: %s", out.String())
+	}
+	var rep struct {
+		Target  string `json:"target"`
+		Passed  int    `json:"passed"`
+		Failed  int    `json:"failed"`
+		Skipped int    `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &rep); err != nil {
+		t.Fatalf("decode conformance report JSON: %v (text=%s)", err, resp.Result.Content[0].Text)
+	}
+	if rep.Target != "in-process" || rep.Passed != 20 || rep.Failed != 0 {
+		t.Fatalf("unexpected offline conformance report: %+v", rep)
+	}
+}
+
+func TestCLI_SendRejectsSignedMDNWithoutPartnerCert(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if rc := run([]string{"send", "--url", "http://127.0.0.1:1", "--to", "ST", "--encrypt=false"}, nil, &out, &errBuf); rc != 2 {
+		t.Fatalf("expected exit 2 when --encrypt=false omits --partner-cert with signed MDN, got rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "--partner-cert is required") {
+		t.Fatalf("unexpected stderr: %s", errBuf.String())
 	}
 }
