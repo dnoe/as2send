@@ -141,12 +141,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		decomp, stats, err := DecompressCMS(der, 0, req.MaxDecompSize)
 		if err != nil {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					fmt.Sprintf("decompress inbound AS2: %v", err),
-					requestedMicAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, fmt.Sprintf("decompress inbound AS2: %v", err), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"processed/Error: decompression-failed",
@@ -181,12 +176,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	case strings.EqualFold(mediaType, "multipart/signed"):
 		if proto := strings.ToLower(strings.TrimSpace(ctParams["protocol"])); proto != "" && !strings.Contains(proto, "pkcs7-signature") {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					fmt.Sprintf("unsupported multipart/signed protocol %q", proto),
-					requestedMicAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, fmt.Sprintf("unsupported multipart/signed protocol %q", proto), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"failed/Failure: unsupported-format",
@@ -199,12 +189,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		sp, err := ExtractSignedParts(currentCT, currentBytes)
 		if err != nil {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					fmt.Sprintf("extract signed parts: %v", err),
-					requestedMicAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, fmt.Sprintf("extract signed parts: %v", err), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
@@ -240,12 +225,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(sp.Part1Raw)
 		if err != nil {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					fmt.Sprintf("split signed part1 MIME entity: %v", err),
-					micAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, fmt.Sprintf("split signed part1 MIME entity: %v", err), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
@@ -293,6 +273,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			der := unwrapBinaryOrBase64(p1Body, p1CTE)
 			decomp, stats, err := DecompressCMS(der, 0, req.MaxDecompSize)
 			if err != nil {
+				if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(vr.Verified && vr.TrustedByPartner) {
+					return finishMaskedDecryptFailure(res, req, fmt.Sprintf("decompress signed Part 1: %v", err), requestedMicAlg)
+				}
 				return finishInboundFailure(res, req,
 					"processed/Error: decompression-failed",
 					"Decompression of signed AS2 payload failed.",
@@ -316,6 +299,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 		decodedBody, cteErr := decodePayloadTransferEncoding(p1Body, p1CTE)
 		if cteErr != nil {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(vr.Verified && vr.TrustedByPartner) {
+				return finishMaskedDecryptFailure(res, req, cteErr.Error(), requestedMicAlg)
+			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
 				"Unsupported or malformed Content-Transfer-Encoding in signed payload.",
@@ -351,6 +337,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			res.DualMIC = dual
 			decomp, stats, dErr := DecompressCMS(content, 0, req.MaxDecompSize)
 			if dErr != nil {
+				if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(vr.Verified && vr.TrustedByPartner) {
+					return finishMaskedDecryptFailure(res, req, fmt.Sprintf("decompress opaque signed payload: %v", dErr), requestedMicAlg)
+				}
 				return finishInboundFailure(res, req,
 					"processed/Error: decompression-failed",
 					"Decompression of opaque signed AS2 payload failed.",
@@ -383,6 +372,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 				cDER := unwrapBinaryOrBase64(innerBody, innerCTE)
 				decomp, stats, dErr := DecompressCMS(cDER, 0, req.MaxDecompSize)
 				if dErr != nil {
+					if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(vr.Verified && vr.TrustedByPartner) {
+						return finishMaskedDecryptFailure(res, req, fmt.Sprintf("decompress opaque signed inner MIME: %v", dErr), requestedMicAlg)
+					}
 					return finishInboundFailure(res, req,
 						"processed/Error: decompression-failed",
 						"Decompression of opaque signed AS2 payload failed.",
@@ -406,6 +398,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			}
 			decodedBody, cteErr := decodePayloadTransferEncoding(innerBody, innerCTE)
 			if cteErr != nil {
+				if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(vr.Verified && vr.TrustedByPartner) {
+					return finishMaskedDecryptFailure(res, req, cteErr.Error(), requestedMicAlg)
+				}
 				return finishInboundFailure(res, req,
 					"processed/Error: unexpected-processing-error",
 					"Malformed Content-Transfer-Encoding inside opaque signed-data.",
@@ -424,12 +419,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	default:
 		if isPKCS7, _ := pkcs7HeaderSMIMEType(currentCT); isPKCS7 {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					fmt.Sprintf("unsupported inner pkcs7-mime Content-Type %q", currentCT),
-					requestedMicAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, fmt.Sprintf("unsupported inner pkcs7-mime Content-Type %q", currentCT), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"failed/Failure: unsupported-format",
@@ -442,12 +432,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		decodedBody, cteErr := decodePayloadTransferEncoding(currentBytes, currentCTE)
 		if cteErr != nil {
 			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
-				return finishInboundFailure(res, req,
-					"processed/Error: decryption-failed",
-					"AS2 payload decryption failed.",
-					cteErr.Error(),
-					requestedMicAlg,
-				)
+				return finishMaskedDecryptFailure(res, req, cteErr.Error(), requestedMicAlg)
 			}
 			return finishInboundFailure(res, req,
 				"processed/Error: unexpected-processing-error",
@@ -479,6 +464,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 
 	// Step 3b: Reject disposition-notification MDN MIME payloads inside inbound AS2 message processing (NIT-CVJ).
 	if isDispositionNotificationPayload(res.PayloadContentType) {
+		if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !(res.Signed && res.SignatureVerify.Verified && res.SignatureVerify.TrustedByPartner) {
+			return finishMaskedDecryptFailure(res, req, fmt.Sprintf("rejected disposition-notification MDN MIME payload inside inbound AS2 message (%s)", res.PayloadContentType), requestedMicAlg)
+		}
 		return finishInboundFailure(res, req,
 			"processed/Error: unexpected-processing-error",
 			"Disposition-notification MDN cannot be processed as an inbound AS2 EDI payload.",
@@ -492,9 +480,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	humanText := fmt.Sprintf("AS2 message %s processed successfully.", msgID)
 
 	if !req.LoopbackMode && req.RequireSigned && res.Encrypted && !res.Signed {
-		disposition = "processed/Error: decryption-failed"
-		humanText = "AS2 payload decryption failed."
-		res.Error = "partner policy requires digital signature inside encrypted envelope"
+		return finishMaskedDecryptFailure(res, req, "partner policy requires digital signature inside encrypted envelope", requestedMicAlg)
 	} else if !req.LoopbackMode && ((req.RequireEncrypted && !res.Encrypted) || (req.RequireSigned && !res.Signed)) {
 		disposition = "processed/Error: insufficient-message-security"
 		humanText = "Inbound AS2 message failed partner encryption/signing security policy."
@@ -509,6 +495,9 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 			sigOK = sigOK && res.SignatureVerify.TrustedByPartner
 		}
 		if !sigOK {
+			if !req.LoopbackMode && req.RequireSigned && res.Encrypted {
+				return finishMaskedDecryptFailure(res, req, res.SignatureVerify.Error, requestedMicAlg)
+			}
 			res.Error = res.SignatureVerify.Error
 			if req.LoopbackMode {
 				disposition = "processed/Error: integrity-check-failed"
@@ -545,6 +534,20 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	}
 
 	return res, nil
+}
+
+// finishMaskedDecryptFailure collapses any post-decryption error prior to
+// Verified && TrustedByPartner signature verification on RequireSigned encrypted
+// stations into an identical decryption-failed MDN (empty MIC, constant human text,
+// request-derived signing alg) to eliminate CBC padding/format oracles (NIT-DSG).
+func finishMaskedDecryptFailure(res *InboundResult, req InboundRequest, internalErr, requestedMicAlg string) (*InboundResult, error) {
+	res.DualMIC = DualMICResult{}
+	return finishInboundFailure(res, req,
+		"processed/Error: decryption-failed",
+		"AS2 payload decryption failed.",
+		internalErr,
+		requestedMicAlg,
+	)
 }
 
 func finishInboundFailure(res *InboundResult, req InboundRequest, disposition, wireText, internalErr, micAlg string) (*InboundResult, error) {
