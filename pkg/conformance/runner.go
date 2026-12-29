@@ -67,6 +67,7 @@ type Report struct {
 
 type loopbackSessionResp struct {
 	SessionID      string           `json:"session_id"`
+	SessionToken   string           `json:"session_token,omitempty"`
 	AS2ID          string           `json:"as2_id"`
 	InboundURL     string           `json:"inbound_url"`
 	StationCertPEM string           `json:"station_cert_pem"`
@@ -231,7 +232,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	started := time.Now().UTC()
 	rep := &Report{StartedAt: started}
 
-	var baseHost, targetURL, as2To, sessionID string
+	var baseHost, targetURL, as2To, sessionID, sessionToken string
 	var partnerCert *x509.Certificate
 
 	if strings.TrimSpace(cfg.DirectURL) != "" {
@@ -264,6 +265,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			return nil, err
 		}
 		sessionID = sess.SessionID
+		sessionToken = sess.SessionToken
 		rep.SessionID = sessionID
 		as2To = sess.AS2ID
 		if as2To == "" {
@@ -298,6 +300,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 				mode:          rep.Mode,
 				baseHost:      baseHost,
 				sessionID:     sessionID,
+				sessionToken:  sessionToken,
 				targetURL:     targetURL,
 				as2To:         as2To,
 				defaultFrom:   as2From,
@@ -328,6 +331,7 @@ type runEnv struct {
 	mode          string
 	baseHost      string
 	sessionID     string
+	sessionToken  string
 	targetURL     string
 	as2To         string
 	defaultFrom   string
@@ -346,7 +350,7 @@ func runSingleVector(ctx context.Context, client *http.Client, env runEnv, v Vec
 	}
 
 	if v.Mode == "loopback_simulate_sse" {
-		if err := runLoopbackSimulateSSE(ctx, client, env.baseHost, env.sessionID, env.partnerCert, v.Expect); err != nil {
+		if err := runLoopbackSimulateSSE(ctx, client, env.baseHost, env.sessionID, env.sessionToken, env.partnerCert, v.Expect); err != nil {
 			res.Status = "fail"
 			res.Error = err.Error()
 		}
@@ -354,13 +358,13 @@ func runSingleVector(ctx context.Context, client *http.Client, env runEnv, v Vec
 	}
 
 	if env.mode == "loopback" && v.WireKind == "certless_signed_data" {
-		if err := setLoopbackPartnerCert(ctx, client, env.baseHost, env.sessionID, env.senderCertPEM); err != nil {
+		if err := setLoopbackPartnerCert(ctx, client, env.baseHost, env.sessionID, env.sessionToken, env.senderCertPEM); err != nil {
 			res.Status = "fail"
 			res.Error = fmt.Sprintf("upload partner cert: %v", err)
 			return res
 		}
 		defer func() {
-			_ = setLoopbackPartnerCert(ctx, client, env.baseHost, env.sessionID, "")
+			_ = setLoopbackPartnerCert(ctx, client, env.baseHost, env.sessionID, env.sessionToken, "")
 		}()
 	}
 
@@ -424,7 +428,7 @@ func runSingleVector(ctx context.Context, client *http.Client, env runEnv, v Vec
 	}
 
 	if env.mode == "loopback" {
-		hs, err := fetchHandshakeByMessageID(ctx, client, env.baseHost, env.sessionID, built.MessageID)
+		hs, err := fetchHandshakeByMessageID(ctx, client, env.baseHost, env.sessionID, env.sessionToken, built.MessageID)
 		if err != nil {
 			res.Status = "fail"
 			res.Error = err.Error()
@@ -570,11 +574,14 @@ func allocateLoopbackSession(ctx context.Context, client *http.Client, baseHost 
 	return &sess, nil
 }
 
-func setLoopbackPartnerCert(ctx context.Context, client *http.Client, baseHost, sessionID, pemText string) error {
+func setLoopbackPartnerCert(ctx context.Context, client *http.Client, baseHost, sessionID, sessionToken, pemText string) error {
 	url := fmt.Sprintf("%s/api/loopback/sessions/%s/partner-cert", baseHost, sessionID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, strings.NewReader(pemText))
 	if err != nil {
 		return err
+	}
+	if sessionToken != "" {
+		req.Header.Set("X-Loopback-Session-Token", sessionToken)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -588,11 +595,14 @@ func setLoopbackPartnerCert(ctx context.Context, client *http.Client, baseHost, 
 	return nil
 }
 
-func fetchHandshakeByMessageID(ctx context.Context, client *http.Client, baseHost, sessionID, msgID string) (*handshakeEvent, error) {
+func fetchHandshakeByMessageID(ctx context.Context, client *http.Client, baseHost, sessionID, sessionToken, msgID string) (*handshakeEvent, error) {
 	url := fmt.Sprintf("%s/api/loopback/sessions/%s", baseHost, sessionID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
+	}
+	if sessionToken != "" {
+		req.Header.Set("X-Loopback-Session-Token", sessionToken)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -625,7 +635,7 @@ type sseFrame struct {
 	Err   error
 }
 
-func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, sessionID string, partnerCert *x509.Certificate, exp ExpectedOutput) error {
+func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, sessionID, sessionToken string, partnerCert *x509.Certificate, exp ExpectedOutput) error {
 	sseCtx, sseCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer sseCancel()
 
@@ -633,6 +643,9 @@ func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, 
 	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, eventsURL, nil)
 	if err != nil {
 		return err
+	}
+	if sessionToken != "" {
+		sseReq.Header.Set("X-Loopback-Session-Token", sessionToken)
 	}
 	sseResp, err := client.Do(sseReq)
 	if err != nil {
@@ -651,7 +664,7 @@ func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, 
 	}
 
 	for _, injectLF := range []bool{false, true} {
-		simResp, err := triggerLoopbackSimulate(sseCtx, client, baseHost, sessionID, injectLF)
+		simResp, err := triggerLoopbackSimulate(sseCtx, client, baseHost, sessionID, sessionToken, injectLF)
 		if err != nil {
 			return err
 		}
@@ -699,7 +712,7 @@ func runLoopbackSimulateSSE(ctx context.Context, client *http.Client, baseHost, 
 	return nil
 }
 
-func triggerLoopbackSimulate(ctx context.Context, client *http.Client, baseHost, sessionID string, injectLF bool) (*simulateResponse, error) {
+func triggerLoopbackSimulate(ctx context.Context, client *http.Client, baseHost, sessionID, sessionToken string, injectLF bool) (*simulateResponse, error) {
 	url := fmt.Sprintf("%s/api/loopback/sessions/%s/simulate", baseHost, sessionID)
 	payload, _ := json.Marshal(map[string]bool{"inject_lf_bug": injectLF})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
@@ -707,6 +720,9 @@ func triggerLoopbackSimulate(ctx context.Context, client *http.Client, baseHost,
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if sessionToken != "" {
+		req.Header.Set("X-Loopback-Session-Token", sessionToken)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("POST %s: %w", url, err)

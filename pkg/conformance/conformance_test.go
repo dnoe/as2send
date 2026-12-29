@@ -585,16 +585,16 @@ func TestVerifyAssertionsAndWireErrorBranches(t *testing.T) {
 	if _, err := allocateLoopbackSession(ctx, c, errSrv.URL); err == nil {
 		t.Fatal("expected HTTP 503 error")
 	}
-	if err := setLoopbackPartnerCert(ctx, c, errSrv.URL, "S1", "bad"); err == nil {
+	if err := setLoopbackPartnerCert(ctx, c, errSrv.URL, "S1", "tok1", "bad"); err == nil {
 		t.Fatal("expected partner-cert HTTP 400 error")
 	}
-	if _, err := triggerLoopbackSimulate(ctx, c, errSrv.URL, "S1", false); err == nil {
+	if _, err := triggerLoopbackSimulate(ctx, c, errSrv.URL, "S1", "tok1", false); err == nil {
 		t.Fatal("expected simulate HTTP 500 error")
 	}
-	if _, err := fetchHandshakeByMessageID(ctx, c, errSrv.URL, "S1", "<m1>"); err == nil {
+	if _, err := fetchHandshakeByMessageID(ctx, c, errSrv.URL, "S1", "tok1", "<m1>"); err == nil {
 		t.Fatal("expected missing handshake error")
 	}
-	if err := runLoopbackSimulateSSE(ctx, c, errSrv.URL, "S1", pair.Cert, ExpectedOutput{}); err == nil {
+	if err := runLoopbackSimulateSSE(ctx, c, errSrv.URL, "S1", "tok1", pair.Cert, ExpectedOutput{}); err == nil {
 		t.Fatal("expected SSE closed-before-ready error")
 	}
 
@@ -713,7 +713,63 @@ func TestLoopbackSimulateSSEHappyPath(t *testing.T) {
 		ISAControlNumber: "000049182",
 		STCodes:          []string{"850"},
 	}
-	if err := runLoopbackSimulateSSE(context.Background(), sseSrv.Client(), sseSrv.URL, "S1", nil, exp); err != nil {
+	if err := runLoopbackSimulateSSE(context.Background(), sseSrv.Client(), sseSrv.URL, "S1", "tok1", nil, exp); err != nil {
 		t.Fatalf("runLoopbackSimulateSSE failed: %v", err)
+	}
+}
+
+func TestRunInProcess(t *testing.T) {
+	rep, err := RunInProcess(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("RunInProcess error: %v", err)
+	}
+	if rep.Failed != 0 || rep.Passed == 0 {
+		t.Fatalf("expected all in-process vectors to pass, got passed=%d failed=%d", rep.Passed, rep.Failed)
+	}
+	// Exercise in-process HTTP error/edge branches.
+	srv, c, err := newInProcessLoopbackServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if resp, err := c.Get(srv.URL + "/api/loopback/sessions"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405, got %d", resp.StatusCode)
+		}
+	}
+	if resp, err := c.Get(srv.URL + "/api/loopback/sessions/WRONG"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", resp.StatusCode)
+		}
+	}
+	if req, err := http.NewRequest(http.MethodPut, srv.URL+"/api/loopback/sessions/LOOP-OFFLINE/partner-cert", strings.NewReader("bad-pem")); err == nil {
+		if resp, err := c.Do(req); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", resp.StatusCode)
+			}
+		}
+	}
+	if resp, err := c.Get(srv.URL + "/api/loopback/sessions/LOOP-OFFLINE/unknown"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", resp.StatusCode)
+		}
+	}
+	if resp, err := c.Get(srv.URL + "/loop/WRONG"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on headerless /loop/ request, got %d", resp.StatusCode)
+		}
+	}
+	ln := newInMemListener("test.local:80")
+	_ = ln.Addr().Network()
+	_ = ln.Addr().String()
+	_, _ = ln.DialContext(context.Background(), "tcp", "other:80")
+	_ = ln.Close()
+	if _, err := RunInProcess(context.Background(), Config{Filter: "[bad"}); err == nil {
+		t.Fatal("expected invalid filter regex error")
 	}
 }

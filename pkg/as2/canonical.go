@@ -566,35 +566,48 @@ func SplitRawMIMEEntity(raw []byte) (headers []byte, body []byte, usedBareLF boo
 // ExtractRawHeaderAll extracts all header values matching name (case-insensitive) in order,
 // unfolding RFC 5322 LWSP continuation lines strictly on their own parent header.
 func ExtractRawHeaderAll(rawHeaders []byte, name string) []string {
-	target := strings.ToLower(name)
-	lines := strings.Split(string(bytes.ReplaceAll(rawHeaders, []byte("\r\n"), []byte("\n"))), "\n")
+	target := []byte(name)
 	var vals []string
 	capturing := false
-	for _, line := range lines {
-		if line == "" {
+	pos := 0
+	for pos < len(rawHeaders) {
+		end := bytes.IndexByte(rawHeaders[pos:], '\n')
+		var line []byte
+		if end < 0 {
+			line = rawHeaders[pos:]
+			pos = len(rawHeaders)
+		} else {
+			line = rawHeaders[pos : pos+end]
+			pos += end + 1
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
 			capturing = false
 			continue
 		}
 		if line[0] == ' ' || line[0] == '\t' {
 			if capturing && len(vals) > 0 {
-				trimmed := strings.TrimSpace(line)
-				if trimmed != "" {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 {
 					if vals[len(vals)-1] == "" {
-						vals[len(vals)-1] = trimmed
+						vals[len(vals)-1] = string(trimmed)
 					} else {
-						vals[len(vals)-1] += " " + trimmed
+						vals[len(vals)-1] += " " + string(trimmed)
 					}
 				}
 			}
 			continue
 		}
 		capturing = false
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
+		colon := bytes.IndexByte(line, ':')
+		if colon < 0 {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(k), target) {
-			vals = append(vals, strings.TrimSpace(v))
+		k := bytes.TrimSpace(line[:colon])
+		if bytes.EqualFold(k, target) {
+			vals = append(vals, string(bytes.TrimSpace(line[colon+1:])))
 			capturing = true
 		}
 	}
@@ -623,11 +636,14 @@ func decodeBase64Fast(body []byte) ([]byte, error) {
 	if err == nil {
 		return dst[:n], nil
 	}
-	rawSrc := bytes.TrimRight(src, "=\r\n")
-	rawDst := make([]byte, base64.RawStdEncoding.DecodedLen(len(rawSrc)))
-	n, rawErr := base64.RawStdEncoding.Decode(rawDst, rawSrc)
-	if rawErr == nil {
-		return rawDst[:n], nil
+	// Only retry with RawStdEncoding when the input is potentially unpadded/incorrectly padded.
+	if bytes.ContainsRune(src, '=') || len(bytes.TrimRight(src, "\r\n"))%4 != 0 {
+		rawSrc := bytes.TrimRight(src, "=\r\n")
+		rawDst := make([]byte, base64.RawStdEncoding.DecodedLen(len(rawSrc)))
+		n, rawErr := base64.RawStdEncoding.Decode(rawDst, rawSrc)
+		if rawErr == nil {
+			return rawDst[:n], nil
+		}
 	}
 	return nil, err
 }

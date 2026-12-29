@@ -27,29 +27,30 @@ type InboundRequest struct {
 }
 
 type InboundResult struct {
-	AS2From            string           `json:"as2_from"`
-	AS2To              string           `json:"as2_to"`
-	MessageID          string           `json:"message_id"`
-	Encrypted          bool             `json:"encrypted"`
-	EncryptionCipher   string           `json:"encryption_cipher,omitempty"`
-	Signed             bool             `json:"signed"`
-	SignatureVerify    VerifyResult     `json:"signature_verify"`
-	Compressed         bool             `json:"compressed"`
-	CompressionStats   CompressionStats `json:"compression_stats,omitempty"`
-	DualMIC            DualMICResult    `json:"dual_mic"`
-	CanonicalSigPassed bool             `json:"canonical_sig_passed,omitempty"`
-	PayloadContentType string           `json:"payload_content_type"`
-	PayloadFilename    string           `json:"payload_filename,omitempty"`
-	DecryptedPayload   []byte           `json:"-"`
-	MDNRequested       bool             `json:"mdn_requested"`
-	MDNSignedRequested bool             `json:"mdn_signed_requested"`
-	AsyncMDNURL        string           `json:"async_mdn_url,omitempty"`
-	Disposition        string           `json:"disposition"`
-	MDNMessageID       string           `json:"mdn_message_id,omitempty"`
-	MDNContentType     string           `json:"mdn_content_type"`
-	MDNBody            []byte           `json:"-"`
-	DiagnosticWarnings []string         `json:"diagnostic_warnings,omitempty"`
-	Error              string           `json:"error,omitempty"`
+	AS2From                   string           `json:"as2_from"`
+	AS2To                     string           `json:"as2_to"`
+	MessageID                 string           `json:"message_id"`
+	Encrypted                 bool             `json:"encrypted"`
+	EncryptionCipher          string           `json:"encryption_cipher,omitempty"`
+	Signed                    bool             `json:"signed"`
+	SignatureVerify           VerifyResult     `json:"signature_verify"`
+	Compressed                bool             `json:"compressed"`
+	CompressionStats          CompressionStats `json:"compression_stats,omitempty"`
+	DualMIC                   DualMICResult    `json:"dual_mic"`
+	CanonicalSigPassed        bool             `json:"canonical_sig_passed,omitempty"`
+	PayloadContentType        string           `json:"payload_content_type"`
+	PayloadFilename           string           `json:"payload_filename,omitempty"`
+	DecryptedPayload          []byte           `json:"-"`
+	MDNRequested              bool             `json:"mdn_requested"`
+	MDNSignedRequested        bool             `json:"mdn_signed_requested"`
+	AsyncMDNURL               string           `json:"async_mdn_url,omitempty"`
+	Disposition               string           `json:"disposition"`
+	MDNMessageID              string           `json:"mdn_message_id,omitempty"`
+	MDNContentType            string           `json:"mdn_content_type"`
+	MDNBody                   []byte           `json:"-"`
+	DecryptionAttemptedFailed bool             `json:"-"`
+	DiagnosticWarnings        []string         `json:"diagnostic_warnings,omitempty"`
+	Error                     string           `json:"error,omitempty"`
 }
 
 // ProcessInbound executes the RFC 4130 unwrap pipeline:
@@ -67,6 +68,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 
 	dno := strings.ToLower(strings.Join(req.Headers.Values("Disposition-Notification-Options"), "; "))
 	dnoSignedReq, requestedMicAlg, dnoHasMicAlg, dnoErrDisp, dnoErrDetail := parseDispositionNotificationOptions(dno)
+	dnoSignedCritRequired := strings.Contains(dno, "signed-receipt-protocol") && strings.Contains(dno, "required")
 
 	res := &InboundResult{
 		AS2From:            as2From,
@@ -106,6 +108,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		der := unwrapBinaryOrBase64(currentBytes, currentCTE)
 		plain, cipherName, err := DecryptCMS(der, req.StationCert, req.StationKey)
 		if err != nil {
+			res.DecryptionAttemptedFailed = true
 			return finishInboundFailure(res, req,
 				"processed/Error: decryption-failed",
 				"AS2 payload decryption failed.",
@@ -249,7 +252,7 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 		}
 		res.DualMIC = dual
 
-		if !vr.Verified && dual.CRLFViolation {
+		if !vr.Verified && dual.CRLFViolation && (req.LoopbackMode || len(sp.Part1Raw) <= 1<<20) {
 			canonBytes := canonicalizeForMIC(sp.Part1Raw, p1Hdr, p1Body, isBinaryPart1)
 			canonVR := VerifyDetachedCMSWithCerts(sp.SignatureDER, canonBytes, partnerCerts)
 			if canonVR.Verified {
@@ -511,6 +514,31 @@ func ProcessInbound(req InboundRequest) (*InboundResult, error) {
 	res.Disposition = disposition
 
 	if res.MDNRequested || req.LoopbackMode {
+		if res.MDNSignedRequested && dnoSignedCritRequired && (req.StationCert == nil || req.StationKey == nil) {
+			disposition = "failed/Failure: unsupported-format"
+			humanText = "Receiver cannot satisfy signed-receipt-protocol=required."
+			res.Error = "signed MDN requested but station signing cert/key unavailable"
+			res.Disposition = disposition
+			mdnMsgID := NewMessageID("")
+			res.MDNMessageID = mdnMsgID
+			mdnCT, mdnBody, err := BuildMDN(MDNOptions{
+				AS2From:            as2From,
+				AS2To:              as2To,
+				MessageID:          mdnMsgID,
+				OriginalMessageID:  msgID,
+				ReceivedContentMIC: res.DualMIC.RawMIC,
+				Disposition:        disposition,
+				HumanText:          humanText,
+				Sign:               false,
+				MicAlg:             res.DualMIC.Algorithm,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("build MDN: %w", err)
+			}
+			res.MDNContentType = mdnCT
+			res.MDNBody = mdnBody
+			return res, nil
+		}
 		mdnMsgID := NewMessageID("")
 		res.MDNMessageID = mdnMsgID
 		mdnCT, mdnBody, err := BuildMDN(MDNOptions{
@@ -729,11 +757,23 @@ func looksLikeMIMEHeaderBlock(hdr []byte) bool {
 	if len(hdr) == 0 {
 		return false
 	}
-	s := strings.ReplaceAll(string(hdr), "\r\n", "\n")
 	sawHeader := false
 	hasKnownMIME := false
-	for _, line := range strings.Split(s, "\n") {
-		if line == "" {
+	pos := 0
+	for pos < len(hdr) {
+		end := bytes.IndexByte(hdr[pos:], '\n')
+		var line []byte
+		if end < 0 {
+			line = hdr[pos:]
+			pos = len(hdr)
+		} else {
+			line = hdr[pos : pos+end]
+			pos += end + 1
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
 			continue
 		}
 		if line[0] == ' ' || line[0] == '\t' {
@@ -742,7 +782,7 @@ func looksLikeMIMEHeaderBlock(hdr []byte) bool {
 			}
 			continue
 		}
-		colon := strings.IndexByte(line, ':')
+		colon := bytes.IndexByte(line, ':')
 		if colon <= 0 {
 			return false
 		}
@@ -754,8 +794,10 @@ func looksLikeMIMEHeaderBlock(hdr []byte) bool {
 			}
 		}
 		sawHeader = true
-		switch strings.ToLower(name) {
-		case "content-type", "content-transfer-encoding", "content-disposition", "mime-version":
+		if bytes.EqualFold(name, []byte("content-type")) ||
+			bytes.EqualFold(name, []byte("content-transfer-encoding")) ||
+			bytes.EqualFold(name, []byte("content-disposition")) ||
+			bytes.EqualFold(name, []byte("mime-version")) {
 			hasKnownMIME = true
 		}
 	}

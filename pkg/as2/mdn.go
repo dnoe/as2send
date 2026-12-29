@@ -182,6 +182,9 @@ func IsErrorDisposition(disposition string) bool {
 	if !hasMod {
 		return false
 	}
+	if strings.Contains(modPart, ";") {
+		return true
+	}
 	for _, mod := range strings.Split(modPart, ",") {
 		kw, _, _ := strings.Cut(strings.TrimSpace(mod), ":")
 		kw = strings.TrimSpace(kw)
@@ -234,29 +237,41 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 		reportCT = ExtractRawHeader(p1Hdr, "Content-Type")
 		reportBody = p1Body
 
-	case isPKCS7MediaType(mediaType) && (strings.EqualFold(params["smime-type"], "signed-data") || (strings.TrimSpace(params["smime-type"]) == "" && isSignedCMS(unwrapBinaryOrBase64(body, "")))):
-		out.Signed = true
-		der := unwrapBinaryOrBase64(body, "")
-		content, vr := VerifyOpaqueCMSWithCerts(der, verifyCerts)
-		out.VerifyResult = vr
-		out.SignatureVerified = vr.Verified
-		out.SignatureError = vr.Error
-		if len(content) == 0 && vr.Error != "" {
-			return nil, fmt.Errorf("verify opaque signed MDN: %s", vr.Error)
+	case isPKCS7MediaType(mediaType):
+		smimeType := strings.TrimSpace(params["smime-type"])
+		var der []byte
+		isOpaqueSigned := strings.EqualFold(smimeType, "signed-data")
+		if isOpaqueSigned {
+			der = unwrapBinaryOrBase64(body, "")
+		} else if smimeType == "" {
+			der = unwrapBinaryOrBase64(body, "")
+			isOpaqueSigned = isSignedCMS(der)
 		}
-		p1Hdr, p1Body, _, err := SplitRawMIMEEntity(content)
-		if err != nil {
-			return nil, fmt.Errorf("split opaque signed MDN: %w", err)
+		if isOpaqueSigned {
+			out.Signed = true
+			content, vr := VerifyOpaqueCMSWithCerts(der, verifyCerts)
+			out.VerifyResult = vr
+			out.SignatureVerified = vr.Verified
+			out.SignatureError = vr.Error
+			if len(content) == 0 && vr.Error != "" {
+				return nil, fmt.Errorf("verify opaque signed MDN: %s", vr.Error)
+			}
+			p1Hdr, p1Body, _, err := SplitRawMIMEEntity(content)
+			if err != nil {
+				return nil, fmt.Errorf("split opaque signed MDN: %w", err)
+			}
+			reportCT = ExtractRawHeader(p1Hdr, "Content-Type")
+			reportBody = p1Body
 		}
-		reportCT = ExtractRawHeader(p1Hdr, "Content-Type")
-		reportBody = p1Body
 	}
 
 	reportMT, reportParams, err := mime.ParseMediaType(reportCT)
 	if err != nil || !strings.EqualFold(reportMT, "multipart/report") {
 		return nil, fmt.Errorf("extract multipart/report MDN: unexpected Content-Type %q", reportCT)
 	}
-	if rt := strings.TrimSpace(reportParams["report-type"]); rt != "" && !strings.EqualFold(rt, "disposition-notification") {
+	if rt := strings.TrimSpace(reportParams["report-type"]); rt == "" {
+		return nil, fmt.Errorf("extract multipart/report MDN: missing report-type")
+	} else if !strings.EqualFold(rt, "disposition-notification") {
 		return nil, fmt.Errorf("extract multipart/report MDN: unexpected report-type %q", rt)
 	}
 
@@ -294,6 +309,14 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 			foundMDNPart = true
 			// Parse only RFC 3798 per-message and per-recipient header blocks (up to 2 blocks).
 			mdnHeaderBytes := extractRFC3798HeaderBlocks(decodedBody)
+			reportingUAs := ExtractRawHeaderAll(mdnHeaderBytes, "Reporting-UA")
+			if len(reportingUAs) > 1 {
+				return nil, fmt.Errorf("duplicate Reporting-UA headers in MDN")
+			}
+			finalRecipients := ExtractRawHeaderAll(mdnHeaderBytes, "Final-Recipient")
+			if len(finalRecipients) > 1 {
+				return nil, fmt.Errorf("duplicate Final-Recipient headers in MDN")
+			}
 			origIDs := ExtractRawHeaderAll(mdnHeaderBytes, "Original-Message-ID")
 			if len(origIDs) > 1 {
 				return nil, fmt.Errorf("duplicate Original-Message-ID headers in MDN")
@@ -306,8 +329,12 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 			if len(mics) > 1 {
 				return nil, fmt.Errorf("duplicate Received-Content-MIC headers in MDN")
 			}
-			out.ReportingUA = ExtractRawHeader(mdnHeaderBytes, "Reporting-UA")
-			out.FinalRecipient = ExtractRawHeader(mdnHeaderBytes, "Final-Recipient")
+			if len(reportingUAs) == 1 {
+				out.ReportingUA = reportingUAs[0]
+			}
+			if len(finalRecipients) == 1 {
+				out.FinalRecipient = finalRecipients[0]
+			}
 			if len(origIDs) == 1 {
 				out.OriginalMessageID = origIDs[0]
 			}
@@ -332,6 +359,7 @@ func ParseMDNWithCerts(contentType string, body []byte, verifyCerts []*x509.Cert
 // (per-message and per-recipient) separated by blank lines.
 func extractRFC3798HeaderBlocks(raw []byte) []byte {
 	norm := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	norm = bytes.ReplaceAll(norm, []byte("\r"), []byte("\n"))
 	lines := bytes.Split(norm, []byte("\n"))
 	var out bytes.Buffer
 	groups := 0

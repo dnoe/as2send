@@ -383,6 +383,40 @@ func isSignedCMS(der []byte) bool {
 	return ok && bytes.Equal(rawOID, rawOIDCMSSignedData)
 }
 
+// PeekOpaqueSignedContent extracts the encapsulated content bytes of a CMS SignedData
+// ContentInfo without performing signature verification. Used for cheap protocol sniffing
+// (e.g. detecting async MDN callbacks before full verification).
+func PeekOpaqueSignedContent(der []byte) ([]byte, bool) {
+	norm, err := berToDER(der)
+	if err != nil {
+		return nil, false
+	}
+	var ci cmsContentInfo
+	if _, err := asn1.Unmarshal(norm, &ci); err != nil || !ci.ContentType.Equal(oidCMSSignedData) {
+		return nil, false
+	}
+	var sd struct {
+		Version          int
+		DigestAlgorithms asn1.RawValue
+		EncapContentInfo struct {
+			ContentType asn1.ObjectIdentifier
+			Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+		}
+	}
+	if _, err := asn1.Unmarshal(ci.Content.Bytes, &sd); err != nil {
+		return nil, false
+	}
+	if len(sd.EncapContentInfo.Content.Bytes) == 0 {
+		return nil, false
+	}
+	raw := sd.EncapContentInfo.Content.Bytes
+	var inner []byte
+	if rest, err := asn1.Unmarshal(raw, &inner); err == nil && len(rest) == 0 {
+		return inner, true
+	}
+	return raw, true
+}
+
 func cipherNameFromRawOID(rawOID []byte) (string, bool) {
 	switch {
 	case bytes.Equal(rawOID, rawOIDAES256CBC):
@@ -1040,18 +1074,23 @@ func pkcs7Unpad(data []byte, blockLen int) ([]byte, error) {
 		return nil, errors.New("pkcs7: invalid padded block length")
 	}
 	padLen := int(data[len(data)-1])
-	if padLen < 1 || padLen > blockLen || padLen > len(data) {
+	validLen := subtle.ConstantTimeLessOrEq(1, padLen) & subtle.ConstantTimeLessOrEq(padLen, blockLen) & subtle.ConstantTimeLessOrEq(padLen, len(data))
+	var bad int
+	n := len(data)
+	scan := blockLen
+	if scan > n {
+		scan = n
+	}
+	for i := 0; i < scan; i++ {
+		idx := n - 1 - i
+		inPad := subtle.ConstantTimeLessOrEq(i, padLen-1)
+		mismatch := 1 - subtle.ConstantTimeByteEq(data[idx], byte(padLen))
+		bad |= inPad & mismatch
+	}
+	if validLen == 0 || bad != 0 {
 		return nil, errors.New("pkcs7: invalid padding")
 	}
-	var bad byte
-	start := len(data) - padLen
-	for i := start; i < len(data); i++ {
-		bad |= data[i] ^ byte(padLen)
-	}
-	if subtle.ConstantTimeByteEq(bad, 0) != 1 {
-		return nil, errors.New("pkcs7: invalid padding")
-	}
-	return data[:start], nil
+	return data[:n-padLen], nil
 }
 
 // SignDetachedCMS creates a detached PKCS#7 SignedData DER signature over exact raw Part 1 bytes

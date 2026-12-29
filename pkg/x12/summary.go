@@ -8,7 +8,14 @@ import (
 	"time"
 )
 
-const maxTokenizedSegments = 250
+const (
+	maxTokenizedSegments   = 250
+	maxSummaryInterchanges = 50
+	maxSummaryGroups       = 100
+	maxSummaryTransactions = 250
+	maxSummaryWarnings     = 100
+	MaxSummaryJSONBytes    = 128 * 1024
+)
 
 type Delimiters struct {
 	Element    string `json:"element"`
@@ -68,6 +75,7 @@ type Summary struct {
 	Transactions      []TransactionSet `json:"transactions,omitempty"`
 	TotalSegments     int              `json:"total_segments"`
 	SegmentsTruncated bool             `json:"segments_truncated,omitempty"`
+	SummaryTruncated  bool             `json:"summary_truncated,omitempty"`
 	Segments          []Segment        `json:"segments,omitempty"`
 	Warnings          []string         `json:"warnings,omitempty"`
 }
@@ -258,8 +266,13 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 			if len(sum.Interchanges) == 0 {
 				sum.ISA = isa
 			}
-			sum.Interchanges = append(sum.Interchanges, isa)
-			activeICIdx = len(sum.Interchanges) - 1
+			if len(sum.Interchanges) < maxSummaryInterchanges {
+				sum.Interchanges = append(sum.Interchanges, isa)
+				activeICIdx = len(sum.Interchanges) - 1
+			} else {
+				sum.SummaryTruncated = true
+				activeICIdx = -1
+			}
 			activeICGroupCount = 0
 		case "GS":
 			g := GSEnvelope{
@@ -271,8 +284,13 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 				Version:        elemAt(parts, 8),
 				interchangeIdx: activeICIdx,
 			}
-			sum.Groups = append(sum.Groups, g)
-			activeGroupIdx = len(sum.Groups) - 1
+			if len(sum.Groups) < maxSummaryGroups {
+				sum.Groups = append(sum.Groups, g)
+				activeGroupIdx = len(sum.Groups) - 1
+			} else {
+				sum.SummaryTruncated = true
+				activeGroupIdx = -1
+			}
 			activeGroupTxCount = 0
 			if activeICIdx >= 0 {
 				activeICGroupCount++
@@ -283,8 +301,13 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 				ControlNumber: strings.TrimSpace(elemAt(parts, 2)),
 				groupIdx:      activeGroupIdx,
 			}
-			sum.Transactions = append(sum.Transactions, tx)
-			activeTx = &sum.Transactions[len(sum.Transactions)-1]
+			if len(sum.Transactions) < maxSummaryTransactions {
+				sum.Transactions = append(sum.Transactions, tx)
+				activeTx = &sum.Transactions[len(sum.Transactions)-1]
+			} else {
+				sum.SummaryTruncated = true
+				activeTx = nil
+			}
 			activeTxActualSegs = 1
 			if activeGroupIdx >= 0 {
 				activeGroupTxCount++
@@ -388,6 +411,11 @@ func ParseSummary(payload []byte) (*Summary, bool) {
 		sum.Warnings = append(sum.Warnings, fmt.Sprintf("unclosed ISA %s (missing IEA)", sum.Interchanges[activeICIdx].ControlNumber))
 	}
 
+	if len(sum.Warnings) > maxSummaryWarnings {
+		sum.Warnings = sum.Warnings[:maxSummaryWarnings]
+		sum.SummaryTruncated = true
+	}
+
 	return sum, true
 }
 
@@ -419,11 +447,18 @@ func elemAt(parts []string, idx int) string {
 
 func pad15(s string) string {
 	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) >= 15 {
-		return string(runes[:15])
+	var b strings.Builder
+	b.Grow(15)
+	for i := 0; i < len(s) && b.Len() < 15; i++ {
+		c := s[i]
+		if c >= 0x20 && c <= 0x7e {
+			b.WriteByte(c)
+		}
 	}
-	return s + strings.Repeat(" ", 15-len(runes))
+	for b.Len() < 15 {
+		b.WriteByte(' ')
+	}
+	return b.String()
 }
 
 func sanitizeX12Field(s string) string {

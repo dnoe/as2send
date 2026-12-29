@@ -61,7 +61,7 @@ func TestNIT765And766Coverage(t *testing.T) {
 	if err != nil || !parsed.VerifyResult.TrustedByPartner {
 		t.Fatalf("ParseMDNWithCerts failed: err=%v trusted=%v", err, parsed.VerifyResult.TrustedByPartner)
 	}
-	if _, err := ParseMDN(`multipart/report; boundary="b"`, []byte("--b\r\nnot-headers\r\n--b--\r\n"), nil); err == nil || !strings.Contains(err.Error(), "malformed") {
+	if _, err := ParseMDN(`multipart/report; report-type=disposition-notification; boundary="b"`, []byte("--b\r\nnot-headers\r\n--b--\r\n"), nil); err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("expected malformed subpart error, got %v", err)
 	}
 }

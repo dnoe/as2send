@@ -107,7 +107,7 @@ func CompressCMS(plaintext []byte) ([]byte, error) {
 
 // DecompressCMS parses an RFC 3274 CMS CompressedData DER/BER blob and inflates its zlib stream,
 // enforcing both a maximum output byte limit and a compression ratio bomb cap.
-// When maxRatio <= 0, the default policy applies a 4 MiB floor and 100x ratio cap bounded by maxBytes
+// When maxRatio <= 0, the default policy applies an 8 MiB floor and 100x ratio cap bounded by maxBytes
 // so highly compressible X12 856 / EPCIS XML files succeed cleanly.
 func DecompressCMS(der []byte, maxRatio int, maxBytes int64) ([]byte, CompressionStats, error) {
 	explicitRatio := maxRatio > 0
