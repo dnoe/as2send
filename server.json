@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/as2send",
+  "title": "as2send (RFC 4130 AS2 CLI)",
+  "description": "RFC 4130 AS2 client, S/MIME & CRLF MIC verifier, 20-vector conformance suite, and MCP server.",
+  "version": "0.2.0",
+  "websiteUrl": "https://as2hook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/as2send",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/as2send:0.2.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
