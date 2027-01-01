@@ -207,24 +207,29 @@ func TestP0NITCVJ_RejectEncryptedMDNPayload(t *testing.T) {
 	}
 	envCI.Content.Bytes = append(append([]byte(nil), envCI.Content.Bytes...), 0x00)
 	envCI.Content.FullBytes = nil
-	if badEnv, err := asn1.Marshal(envCI); err == nil {
-		if _, _, err := DecryptCMS(badEnv, station.Cert, station.Key); err == nil {
-			t.Fatalf("expected trailing bytes error in EnvelopedData")
-		}
+	badEnv, err := asn1.Marshal(envCI)
+	if err != nil {
+		t.Fatalf("marshal badEnv: %v", err)
+	}
+	if _, _, err := DecryptCMS(badEnv, station.Cert, station.Key); err == nil {
+		t.Fatalf("expected trailing bytes error in EnvelopedData")
 	}
 	envGCM, err := EncryptCMS([]byte("gcm payload"), station.Cert, "aes256-gcm")
 	if err != nil {
 		t.Fatalf("EncryptCMS gcm: %v", err)
 	}
 	var gcmCI cmsContentInfo
-	if _, err := asn1.Unmarshal(envGCM, &gcmCI); err == nil {
-		gcmCI.Content.Bytes = append(append([]byte(nil), gcmCI.Content.Bytes...), 0x00)
-		gcmCI.Content.FullBytes = nil
-		if badGCM, err := asn1.Marshal(gcmCI); err == nil {
-			if _, _, err := DecryptCMS(badGCM, station.Cert, station.Key); err == nil {
-				t.Fatalf("expected trailing bytes error in AuthEnvelopedData")
-			}
-		}
+	if _, err := asn1.Unmarshal(envGCM, &gcmCI); err != nil {
+		t.Fatalf("unmarshal gcmCI: %v", err)
+	}
+	gcmCI.Content.Bytes = append(append([]byte(nil), gcmCI.Content.Bytes...), 0x00)
+	gcmCI.Content.FullBytes = nil
+	badGCM, err := asn1.Marshal(gcmCI)
+	if err != nil {
+		t.Fatalf("marshal badGCM: %v", err)
+	}
+	if _, _, err := DecryptCMS(badGCM, station.Cert, station.Key); err == nil {
+		t.Fatalf("expected trailing bytes error in AuthEnvelopedData")
 	}
 	if _, err := berToDER(nil); err == nil {
 		t.Fatalf("expected empty BER error")

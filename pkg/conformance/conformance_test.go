@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -732,43 +734,68 @@ func TestRunInProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	if resp, err := c.Get(srv.URL + "/api/loopback/sessions"); err == nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusMethodNotAllowed {
-			t.Fatalf("expected 405, got %d", resp.StatusCode)
-		}
+	resp, err := c.Get(srv.URL + "/api/loopback/sessions")
+	if err != nil {
+		t.Fatalf("GET /api/loopback/sessions failed: %v", err)
 	}
-	if resp, err := c.Get(srv.URL + "/api/loopback/sessions/WRONG"); err == nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected 404, got %d", resp.StatusCode)
-		}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", resp.StatusCode)
 	}
-	if req, err := http.NewRequest(http.MethodPut, srv.URL+"/api/loopback/sessions/LOOP-OFFLINE/partner-cert", strings.NewReader("bad-pem")); err == nil {
-		if resp, err := c.Do(req); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("expected 400, got %d", resp.StatusCode)
-			}
-		}
+	resp, err = c.Get(srv.URL + "/api/loopback/sessions/WRONG")
+	if err != nil {
+		t.Fatalf("GET /api/loopback/sessions/WRONG failed: %v", err)
 	}
-	if resp, err := c.Get(srv.URL + "/api/loopback/sessions/LOOP-OFFLINE/unknown"); err == nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected 404, got %d", resp.StatusCode)
-		}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", resp.StatusCode)
 	}
-	if resp, err := c.Get(srv.URL + "/loop/WRONG"); err == nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("expected 500 on headerless /loop/ request, got %d", resp.StatusCode)
-		}
+	req, err := http.NewRequest(http.MethodPut, srv.URL+"/api/loopback/sessions/LOOP-OFFLINE/partner-cert", strings.NewReader("bad-pem"))
+	if err != nil {
+		t.Fatalf("NewRequest PUT partner-cert failed: %v", err)
+	}
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatalf("PUT partner-cert failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", resp.StatusCode)
+	}
+	resp, err = c.Get(srv.URL + "/api/loopback/sessions/LOOP-OFFLINE/unknown")
+	if err != nil {
+		t.Fatalf("GET /api/loopback/sessions/LOOP-OFFLINE/unknown failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", resp.StatusCode)
+	}
+	resp, err = c.Get(srv.URL + "/loop/WRONG")
+	if err != nil {
+		t.Fatalf("GET /loop/WRONG failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on headerless /loop/ request, got %d", resp.StatusCode)
 	}
 	ln := newInMemListener("test.local:80")
-	_ = ln.Addr().Network()
-	_ = ln.Addr().String()
-	_, _ = ln.DialContext(context.Background(), "tcp", "other:80")
-	_ = ln.Close()
+	if got := ln.Addr().Network(); got != "inmem" {
+		t.Fatalf("ln.Addr().Network() = %q, want %q", got, "inmem")
+	}
+	if got := ln.Addr().String(); got != "test.local:80" {
+		t.Fatalf("ln.Addr().String() = %q, want %q", got, "test.local:80")
+	}
+	conn, err := ln.DialContext(context.Background(), "tcp", "other:80")
+	if err != nil {
+		t.Fatalf("ln.DialContext failed: %v", err)
+	}
+	_ = conn.Close()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("ln.Close failed: %v", err)
+	}
+	if _, err := ln.DialContext(context.Background(), "tcp", "other:80"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ln.DialContext after Close = %v, want net.ErrClosed", err)
+	}
 	if _, err := RunInProcess(context.Background(), Config{Filter: "[bad"}); err == nil {
 		t.Fatal("expected invalid filter regex error")
 	}

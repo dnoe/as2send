@@ -520,12 +520,16 @@ func TestAS2DeepEdgeCoverage(t *testing.T) {
 		{asn1.ObjectIdentifier{1, 2, 3, 4}, "1.2.3.4"},
 	} {
 		var env cmsEnvelopedPeek
-		env.ContentType = OIDCMSData
+		env.ContentType = oidCMSEnvelopedData
+		env.Content.RecipientInfos = asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true}
+		env.Content.EncryptedContentInfo.ContentType = OIDCMSData
 		env.Content.EncryptedContentInfo.ContentEncryptionAlgorithm.Algorithm = tc.oid
-		if b, err := asn1.Marshal(env); err == nil {
-			if got := peekCipherName(b); got != tc.want {
-				t.Fatalf("peekCipherName(%v)=%q want %q", tc.oid, got, tc.want)
-			}
+		b, err := asn1.Marshal(env)
+		if err != nil {
+			t.Fatalf("asn1.Marshal(%v): %v", tc.oid, err)
+		}
+		if got := peekCipherName(b); got != tc.want {
+			t.Fatalf("peekCipherName(%v)=%q want %q", tc.oid, got, tc.want)
 		}
 	}
 
